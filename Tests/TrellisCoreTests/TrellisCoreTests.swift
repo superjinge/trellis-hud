@@ -159,19 +159,34 @@ public enum TrellisCoreTestRunner {
         let activeTask = repo.appendingPathComponent(".trellis/tasks/11-27-build-hud", isDirectory: true)
         let archivedTask = repo.appendingPathComponent(".trellis/tasks/archive/2026-11/11-01-old", isDirectory: true)
         let bootstrapTask = repo.appendingPathComponent(".trellis/tasks/00-bootstrap-guidelines", isDirectory: true)
+        let workflowsDir = repo.appendingPathComponent(".trellis/workflows", isDirectory: true)
         let outsideSecret = tmp.appendingPathComponent("secret.txt")
 
         try FileManager.default.createDirectory(at: activeTask.appendingPathComponent("research"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: archivedTask, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: bootstrapTask, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workflowsDir, withIntermediateDirectories: true)
         try "TOP_SECRET_DATA".write(to: outsideSecret, atomically: true, encoding: .utf8)
+
+        try """
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]`
+        - 1.1 Requirement exploration `[required · repeatable]`
+        ### Phase 2: Execute
+        - 2.1 Implement `[required · repeatable]`
+        - 2.2 Quality check `[required · repeatable]`
+        ### Phase 3: Finish
+        - 3.4 Commit changes `[required · once]`
+        - 3.5 Wrap-up reminder
+        """.write(to: workflowsDir.appendingPathComponent("custom-tdd.md"), atomically: true, encoding: .utf8)
 
         // Create a symlink inside activeTask pointing outside activeTask (must be blocked by loadTaskDocument).
         let escapeSymlink = activeTask.appendingPathComponent("escape.md")
         try FileManager.default.createSymbolicLink(at: escapeSymlink, withDestinationURL: outsideSecret)
 
         try """
-        {"id":"build-hud","title":"Build HUD","status":"in_progress","priority":"P0","subtasks":["Phase A"]}
+        {"id":"build-hud","title":"Build HUD","status":"in_progress","priority":"P0","subtasks":["Phase A"],"workflow":"custom-tdd"}
         """.write(to: activeTask.appendingPathComponent("task.json"), atomically: true, encoding: .utf8)
 
         try """
@@ -215,7 +230,10 @@ public enum TrellisCoreTestRunner {
         let active = ProjectScanner.scanActiveTasks(projectPath: repo.path)
         try expect(active.count == 1, "Expected 1 active task snapshot")
         let task = active[0]
-        try expect(task.phase == .implement, "Expected implement phase")
+        try expect(task.phase == .execute, "Expected execute phase, got \(task.phase)")
+        try expect(task.record.workflow == "custom-tdd", "Expected workflow custom-tdd, got \(task.record.workflow ?? "nil")")
+        try expect(task.workflowDefinition.id == "custom-tdd", "Expected parsed workflow definition id custom-tdd")
+        try expect(task.workflowDefinition.isParsedFromFile == true, "Expected workflow parsed from file")
         try expect(task.completedChecklistCount == 3, "Expected 3 completed checklist items")
         try expect(task.totalChecklistCount == 5, "Expected 5 total checklist items")
         try expect(abs(task.progress - 0.6) < 0.001, "Expected 0.6 honest progress")
@@ -455,6 +473,470 @@ public enum TrellisCoreTestRunner {
         try expect(result.stderr.count == 140_000, "Expected 140000 stderr bytes, got \(result.stderr.count)")
     }
 
+    public static func testNotchEarWidthClampsNonFiniteAndOutOfRange() throws {
+        try expect(NotchEarWidth.clamp(.nan) == NotchEarWidth.defaultPoints, "NaN should fall back to the default")
+        try expect(NotchEarWidth.clamp(.infinity) == NotchEarWidth.defaultPoints, "+Inf should fall back to the default")
+        try expect(NotchEarWidth.clamp(-.infinity) == NotchEarWidth.defaultPoints, "-Inf should fall back to the default")
+        try expect(NotchEarWidth.clamp(10) == NotchEarWidth.minimumPoints, "Below minimum should clamp to 72")
+        try expect(NotchEarWidth.clamp(1_000) == NotchEarWidth.maximumPoints, "Above maximum should clamp to 160")
+        try expect(NotchEarWidth.clamp(120) == 120, "In-range width should be unchanged")
+        try expect(NotchEarWidth.clamp(NotchEarWidth.defaultPoints) == 96, "Default should stay 96")
+    }
+
+    public static func testWorkspaceSelectionKeepsLiveProjectDuringStaleRefresh() throws {
+        let discovered = ["/repo/alpha", "/repo/beta"]
+        let resolved = WorkspaceSelectionPolicy.resolvedProjectPath(
+            scanPreferred: "/repo/alpha",
+            livePreferred: "/repo/beta",
+            discoveredPaths: discovered
+        )
+        try expect(
+            resolved == "/repo/beta",
+            "An in-flight refresh must not overwrite a newer project selection, got \(resolved ?? "nil")"
+        )
+    }
+
+    public static func testWorkspaceSelectionNormalizesPreferredPath() throws {
+        let discovered = ["/repo/alpha", "/repo/beta"]
+        let resolved = WorkspaceSelectionPolicy.resolvedProjectPath(
+            scanPreferred: "/repo/alpha/",
+            livePreferred: "/repo/alpha/",
+            discoveredPaths: discovered
+        )
+        try expect(
+            resolved == "/repo/alpha",
+            "Trailing slash should still match the discovered project, got \(resolved ?? "nil")"
+        )
+    }
+
+    public static func testProjectDetailsRefreshKeepsSelectedTask() throws {
+        let resolved = WorkspaceSelectionPolicy.resolvedTaskId(
+            preferred: "p::task-b",
+            availableIds: ["p::task-a", "p::task-b"]
+        )
+        try expect(
+            resolved == "p::task-b",
+            "Refreshing a project must not snap back to the first task, got \(resolved ?? "nil")"
+        )
+    }
+
+    public static func testAutoFollowDoesNotStealWhileInspecting() throws {
+        let shouldFollow = WorkspaceSelectionPolicy.shouldFollowHookFocus(
+            autoFollowFocus: true,
+            isInspecting: true,
+            currentProjectPath: "/repo/alpha",
+            hookProjectPath: "/repo/beta",
+            knownProjectPaths: ["/repo/alpha", "/repo/beta"]
+        )
+        try expect(!shouldFollow, "Inspecting a task must pin the selected project")
+    }
+
+    public static func testAutoFollowStealsWhenAmbient() throws {
+        let shouldFollow = WorkspaceSelectionPolicy.shouldFollowHookFocus(
+            autoFollowFocus: true,
+            isInspecting: false,
+            currentProjectPath: "/repo/alpha",
+            hookProjectPath: "/repo/beta",
+            knownProjectPaths: ["/repo/alpha", "/repo/beta"]
+        )
+        try expect(shouldFollow, "Collapsed HUD may follow agent focus")
+    }
+
+    public static func testNotchHUDFollowsMouseOntoSecondaryDisplay() throws {
+        let screens = [
+            HUDScreenCandidate(id: "notch", hasHardwareNotch: true),
+            HUDScreenCandidate(id: "external", hasHardwareNotch: false),
+        ]
+        let target = HUDScreenPolicy.targetScreenID(
+            mode: .notch,
+            mouseScreenID: "external",
+            panelScreenID: "notch",
+            screens: screens
+        )
+        try expect(
+            target == "external",
+            "Notch mode should follow the pointer onto a secondary display, got \(target ?? "nil")"
+        )
+    }
+
+    public static func testNotchHUDStaysOnSecondaryWhenPointerIsThere() throws {
+        let screens = [
+            HUDScreenCandidate(id: "notch", hasHardwareNotch: true),
+            HUDScreenCandidate(id: "external", hasHardwareNotch: false),
+        ]
+        let target = HUDScreenPolicy.targetScreenID(
+            mode: .notch,
+            mouseScreenID: "external",
+            panelScreenID: "external",
+            screens: screens
+        )
+        try expect(
+            target == "external",
+            "Notch mode should remain on the secondary display while the pointer is there, got \(target ?? "nil")"
+        )
+    }
+
+    public static func testSimulatedNotchCutoutMatchesHardwareShape() throws {
+        let simulated = NotchHUDMetrics.cutout(
+            hasHardwareNotch: false,
+            hardwareWidth: 0,
+            hardwareHeight: 28
+        )
+        try expect(simulated.width == 180, "Secondary displays should get a 180pt simulated cutout, got \(simulated.width)")
+        try expect(simulated.height == 32, "Simulated notch height should be 32, got \(simulated.height)")
+
+        let hardware = NotchHUDMetrics.cutout(
+            hasHardwareNotch: true,
+            hardwareWidth: 185,
+            hardwareHeight: 37
+        )
+        try expect(hardware.width == 185, "Hardware cutout width should be preserved, got \(hardware.width)")
+        try expect(hardware.height == 37, "Hardware cutout height should be preserved, got \(hardware.height)")
+    }
+
+    public static func testWorkflowResolverPrefersTaskThenDeveloperThenConfig() throws {
+        try expect(
+            ProjectScanner.resolveWorkflow(
+                taskWorkflow: "custom-tdd",
+                developerWorkflow: "dev-wf",
+                configWorkflow: "cfg"
+            ) == "custom-tdd",
+            "Task workflow should win"
+        )
+        try expect(
+            ProjectScanner.resolveWorkflow(
+                taskWorkflow: "  ",
+                developerWorkflow: "dev-wf",
+                configWorkflow: "cfg"
+            ) == "dev-wf",
+            "Blank task workflow should fall back to .developer"
+        )
+        try expect(
+            ProjectScanner.resolveWorkflow(
+                taskWorkflow: nil,
+                developerWorkflow: nil,
+                configWorkflow: "cfg"
+            ) == "cfg",
+            "Config default_workflow should be last fallback"
+        )
+        try expect(
+            ProjectScanner.resolveWorkflow(
+                taskWorkflow: "bad workflow",
+                developerWorkflow: nil,
+                configWorkflow: nil
+            ) == nil,
+            "Invalid workflow ids must be rejected"
+        )
+    }
+
+    public static func testEdgePillStaysOnPanelScreen() throws {
+        let screens = [
+            HUDScreenCandidate(id: "notch", hasHardwareNotch: true),
+            HUDScreenCandidate(id: "external", hasHardwareNotch: false),
+        ]
+        let target = HUDScreenPolicy.targetScreenID(
+            mode: .edgePill,
+            mouseScreenID: "notch",
+            panelScreenID: "external",
+            screens: screens
+        )
+        try expect(
+            target == "external",
+            "Edge pill should stay on the screen where the user placed it, got \(target ?? "nil")"
+        )
+    }
+
+    public static func testMermaidRenderSignalIgnoresStaleTokensAndEmptyDiagrams() throws {
+        let ready = MermaidRenderSignalParser.parse(
+            type: "ready", width: 0, height: 0, message: "", token: 0, activeToken: 4
+        )
+        try expect(ready == .ready, "Boot ready is not tied to a render token")
+
+        let stale = MermaidRenderSignalParser.parse(
+            type: "size", width: 400, height: 300, message: "", token: 2, activeToken: 4
+        )
+        try expect(stale == .ignore, "A timed-out render must not complete the next diagram")
+
+        let empty = MermaidRenderSignalParser.parse(
+            type: "size", width: 8, height: 8, message: "", token: 4, activeToken: 4
+        )
+        try expect(empty == .failed("empty diagram"), "An empty diagram is a failure, not a snapshot")
+
+        let ok = MermaidRenderSignalParser.parse(
+            type: "size", width: 729, height: 803, message: "", token: 4, activeToken: 4
+        )
+        try expect(ok == .diagram(width: 729, height: 803), "A matching size message should snapshot")
+
+        let failed = MermaidRenderSignalParser.parse(
+            type: "error", width: 0, height: 0, message: "  scale failed  ", token: 4, activeToken: 4
+        )
+        try expect(failed == .failed("scale failed"), "Script failure should surface the trimmed message")
+
+        let blankError = MermaidRenderSignalParser.parse(
+            type: "error", width: 0, height: 0, message: "   ", token: 4, activeToken: 4
+        )
+        try expect(blankError == .failed("render failed"), "A blank error still fails the render")
+    }
+
+    public static func testWorkflowParserParsesReviewFirstStepsAndFlowSummary() throws {
+        let markdown = """
+        # Development Workflow
+
+        ## Phase Index
+
+        ```
+        ### Phase 99: Ignored Inside Fence
+        - 9.9 Fake step
+        ```
+
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]` (only after task-creation consent)
+        - 1.1 Requirement exploration `[required · repeatable]` (`prd.md`)
+        - 1.2 Research `[optional · repeatable]`
+        - 1.3 Configure context `[required · once]`
+        - 1.4 Activate task `[required · once]`
+
+        [workflow-state:planning]
+        - 1.9 Should be ignored inside workflow-state block
+        [/workflow-state:planning]
+
+        ### Phase 2: Execute
+        - 2.1 Implement `[required · repeatable]`
+        - 2.2a Expert code review `[required · repeatable]` (`code-review-expert` skill; main session; review-first)
+        - 2.2b Quality check `[required · repeatable]` (`trellis-check`; spec + lint + self-fix)
+        - 2.3 Rollback `[on demand]`
+
+        [workflow-state:in_progress]
+        Flow: `trellis-implement` -> `code-review-expert` (2.2a) -> `trellis-check` (2.2b) -> `trellis-update-spec` -> commit (Phase 3.4) -> `/trellis:finish-work`.
+        [/workflow-state:in_progress]
+
+        ### Phase 3: Finish
+        - 3.2 Debug retrospective `[on demand]`
+        - 3.3 Spec update `[required · once]`
+        - 3.4 Commit changes `[required · once]`
+        - 3.5 Wrap-up reminder
+        - 3.6 文档补齐（按需询问） `[required · once]`
+
+        [trellis-continuation]
+        - 3.9 Ignored inside continuation block
+        [/trellis-continuation]
+
+        ## Phase 1: Plan
+        #### 1.0 Detailed body
+        """
+
+        let def = WorkflowParser.parseWorkflow(
+            markdown: markdown,
+            workflowId: "review-first",
+            sourcePath: ".trellis/workflows/review-first.md"
+        )
+        try expect(def.isParsedFromFile == true, "Expected isParsedFromFile true")
+        try expect(def.phases.count == 3, "Expected 3 phases, got \(def.phases.count)")
+        try expect(def.phases[0].mappedPhase == .plan, "Phase 1 maps to .plan")
+        try expect(def.phases[1].mappedPhase == .execute, "Phase 2 maps to .execute")
+        try expect(def.phases[2].mappedPhase == .finish, "Phase 3 maps to .finish")
+        try expect(
+            def.phases[1].steps.map(\.id) == ["2.1", "2.2a", "2.2b", "2.3"],
+            "Unexpected Phase 2 steps: \(def.phases[1].steps.map(\.id))"
+        )
+        try expect(def.phases[1].steps[1].title == "Expert code review", "Expected 2.2a title")
+        try expect(def.phases[1].steps[1].requirement == .required, "Expected 2.2a required")
+        try expect(def.phases[1].steps[1].isRepeatable == true, "Expected 2.2a repeatable")
+        try expect(def.phases[1].steps[3].requirement == .onDemand, "Expected 2.3 onDemand")
+        try expect(
+            def.phases[2].steps.map(\.id) == ["3.2", "3.3", "3.4", "3.5", "3.6"],
+            "Unexpected Phase 3 steps: \(def.phases[2].steps.map(\.id))"
+        )
+        try expect(def.phases[2].steps[4].title == "文档补齐（按需询问）", "Expected 3.6 Chinese title")
+        try expect(
+            def.inProgressFlowSummary?.contains("code-review-expert") == true,
+            "Expected inProgressFlowSummary to contain code-review-expert"
+        )
+    }
+
+    public static func testWorkflowResolutionFallsBackOnMissingVariantAndWarns() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-wf-resolve-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let trellisDir = tmp.appendingPathComponent(".trellis", isDirectory: true)
+        try FileManager.default.createDirectory(at: trellisDir, withIntermediateDirectories: true)
+        try """
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]`
+        ### Phase 2: Execute
+        - 2.1 Implement `[required · repeatable]`
+        ### Phase 3: Finish
+        - 3.4 Commit changes `[required · once]`
+        """.write(to: trellisDir.appendingPathComponent("workflow.md"), atomically: true, encoding: .utf8)
+
+        let missingPin = WorkflowParser.resolveWorkflowDefinition(
+            projectPath: tmp.path,
+            taskWorkflow: "does-not-exist",
+            developerWorkflow: nil,
+            configWorkflow: nil
+        )
+        try expect(missingPin.definition.id == nil, "Missing pin should fall back to global workflow (id == nil)")
+        try expect(missingPin.definition.sourcePath == ".trellis/workflow.md", "Expected global sourcePath")
+        try expect(missingPin.warning != nil, "Missing per-task pin must emit a warning")
+
+        let missingDefault = WorkflowParser.resolveWorkflowDefinition(
+            projectPath: tmp.path,
+            taskWorkflow: nil,
+            developerWorkflow: "ghost-personal",
+            configWorkflow: "ghost-team"
+        )
+        try expect(missingDefault.definition.id == nil, "Missing defaults should fall back to global workflow")
+        try expect(missingDefault.warning == nil, "Missing personal/team defaults should fall back silently")
+    }
+
+    public static func testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps() throws {
+        let reviewFirstDef = WorkflowParser.parseWorkflow(
+            markdown: """
+            ## Phase Index
+            ### Phase 1: Plan
+            - 1.0 Create task `[required · once]`
+            - 1.1 Requirement exploration `[required · repeatable]`
+            - 1.2 Research `[optional · repeatable]`
+            - 1.3 Configure context `[required · once]`
+            - 1.4 Activate task `[required · once]`
+            ### Phase 2: Execute
+            - 2.1 Implement `[required · repeatable]`
+            - 2.2a Expert code review `[required · repeatable]`
+            - 2.2b Quality check `[required · repeatable]`
+            - 2.3 Rollback `[on demand]`
+            ### Phase 3: Finish
+            - 3.2 Debug retrospective `[on demand]`
+            - 3.3 Spec update `[required · once]`
+            - 3.4 Commit changes `[required · once]`
+            - 3.5 Wrap-up reminder
+            - 3.6 文档补齐（按需询问） `[required · once]`
+            """,
+            workflowId: "review-first",
+            sourcePath: ".trellis/workflows/review-first.md"
+        )
+
+        let record = TaskRecord(
+            id: "yhis-2618",
+            title: "YHIS-2618",
+            status: "in_progress",
+            branch: "feature/YHIS-2618",
+            baseBranch: "dev_i18n",
+            workflow: "review-first"
+        )
+        let baseTask = TaskSnapshot(
+            projectName: "his_v5",
+            projectPath: "/tmp/his_v5",
+            dir: "12-09-yhis-2618",
+            archived: false,
+            record: record,
+            phase: .execute,
+            workflowDefinition: reviewFirstDef,
+            artifacts: TaskArtifacts(
+                hasPrd: true,
+                hasDesign: true,
+                hasImplement: true,
+                hasImplContextManifest: true,
+                hasCheckContextManifest: true,
+                implContextCount: 10,
+                checkContextCount: 6
+            )
+        )
+
+        let cleanGit = GitStatusSnapshot(
+            projectPath: "/tmp/his_v5",
+            branch: "feature/YHIS-2618",
+            upstream: "origin/dev_i18n",
+            ahead: 2,
+            behind: 0,
+            changes: []
+        )
+        let cleanEnriched = ProjectScanner.applyGitSignals(
+            to: [baseTask],
+            gitStatus: cleanGit,
+            branchCommitCounts: ["dev_i18n..feature/YHIS-2618": 2]
+        )[0]
+        try expect(cleanEnriched.phase == .finish, "Committed clean branch should promote to .finish, got \(cleanEnriched.phase)")
+        try expect(cleanEnriched.committedOnBranchCount == 2, "Expected 2 committed commits")
+        try expect(cleanEnriched.isTaskBranchClean == true, "Expected clean task branch")
+
+        let cleanStates = WorkflowParser.evaluateStepStates(for: cleanEnriched)
+        try expect(cleanStates["1.4"] == .done, "Phase 1 steps should be done")
+        try expect(cleanStates["2.2a"] == .done, "Phase 2.2a should be done once in Finish")
+        try expect(cleanStates["3.4"] == .done, "3.4 Commit changes should be done")
+        try expect(cleanStates["3.5"] == .active, "3.5 Wrap-up should be active")
+        try expect(cleanStates["3.6"] == .pending, "3.6 should remain honestly pending")
+
+        let dirtyGit = GitStatusSnapshot(
+            projectPath: "/tmp/his_v5",
+            branch: "feature/YHIS-2618",
+            upstream: "origin/dev_i18n",
+            ahead: 2,
+            behind: 0,
+            changes: [GitFileChange(path: "src/Foo.java", kind: .modified)]
+        )
+        let dirtyEnriched = ProjectScanner.applyGitSignals(
+            to: [baseTask],
+            gitStatus: dirtyGit,
+            branchCommitCounts: ["dev_i18n..feature/YHIS-2618": 2]
+        )[0]
+        try expect(dirtyEnriched.phase == .execute, "Dirty branch should stay in .execute, got \(dirtyEnriched.phase)")
+        try expect(dirtyEnriched.isTaskBranchClean == false, "Expected dirty task branch")
+
+        // Different checked-out branch -> isTaskBranchClean must stay nil (never falsely dirty) and warning must survive
+        var warnedTask = baseTask
+        warnedTask.workflowDefinition.warning = "Custom workflow warning"
+        let otherBranchGit = GitStatusSnapshot(
+            projectPath: "/tmp/his_v5",
+            branch: "dev_i18n",
+            changes: [GitFileChange(path: "other.txt", kind: .modified)]
+        )
+        let otherBranchEnriched = ProjectScanner.applyGitSignals(
+            to: [warnedTask],
+            gitStatus: otherBranchGit,
+            branchCommitCounts: ["dev_i18n..feature/YHIS-2618": 2]
+        )[0]
+        try expect(otherBranchEnriched.isTaskBranchClean == nil, "Other checked-out branch must leave isTaskBranchClean nil")
+        try expect(otherBranchEnriched.phase == .execute, "Unchecked-out branch must not auto-promote to finish")
+        try expect(otherBranchEnriched.phaseWarning == "Custom workflow warning", "Workflow warning must survive applyGitSignals")
+
+        // Review custom status should highlight 2.2a instead of 2.1
+        var reviewTask = baseTask
+        reviewTask.record.status = "review"
+        let reviewStates = WorkflowParser.evaluateStepStates(for: reviewTask)
+        try expect(reviewStates["2.1"] == .done, "Review status should treat 2.1 as done")
+        try expect(reviewStates["2.2a"] == .active, "Review status should highlight 2.2a")
+
+        // Duplicate phase numbers produce unique IDs
+        let dupDef = WorkflowParser.parseWorkflow(
+            markdown: """
+            ## Phase Index
+            ### Phase 2: Build
+            - 2.1 Build `[required · once]`
+            ### Phase 2: Verify
+            - 2.2 Verify `[required · once]`
+            """,
+            workflowId: "dup",
+            sourcePath: ".trellis/workflows/dup.md"
+        )
+        try expect(Set(dupDef.phases.map(\.id)).count == 2, "Duplicate phase numbers must yield unique IDs")
+
+        let (inlinePlanPhase, inlinePlanWarn) = ProjectScanner.inferWorkflowPhase(
+            status: "planning",
+            archived: false,
+            artifacts: TaskArtifacts(hasPrd: true, hasImplContextManifest: false, hasCheckContextManifest: false),
+            checklist: []
+        )
+        try expect(inlinePlanPhase == .plan, "Expected .plan")
+        try expect(inlinePlanWarn == nil, "Inline planning without jsonl manifests should not warn")
+
+        try expect(SpecAndGitAnalyzer.isSafeGitRef("feature/YHIS-2618") == true, "Valid feature branch")
+        try expect(SpecAndGitAnalyzer.isSafeGitRef("--all") == false, "Reject leading dash")
+        try expect(SpecAndGitAnalyzer.isSafeGitRef("main..dev") == false, "Reject range syntax")
+        try expect(SpecAndGitAnalyzer.isSafeGitRef("bad branch") == false, "Reject spaces")
+    }
+
     public static func runAll() throws {
         try testTaskRecordDecodesCanonicalAndLegacySubtasks()
         try testAppLanguageConfigTolerantDecode()
@@ -466,6 +948,21 @@ public enum TrellisCoreTestRunner {
         try testMemoryReaderScansJournalsAndSearchesAntigravitySessions()
         try testHookEventParserTimestampsAndArchiveSkip()
         try testSubprocessRunnerLargeOutputDoesNotDeadlock()
+        try testNotchEarWidthClampsNonFiniteAndOutOfRange()
+        try testWorkspaceSelectionKeepsLiveProjectDuringStaleRefresh()
+        try testWorkspaceSelectionNormalizesPreferredPath()
+        try testProjectDetailsRefreshKeepsSelectedTask()
+        try testAutoFollowDoesNotStealWhileInspecting()
+        try testAutoFollowStealsWhenAmbient()
+        try testNotchHUDFollowsMouseOntoSecondaryDisplay()
+        try testNotchHUDStaysOnSecondaryWhenPointerIsThere()
+        try testSimulatedNotchCutoutMatchesHardwareShape()
+        try testWorkflowResolverPrefersTaskThenDeveloperThenConfig()
+        try testEdgePillStaysOnPanelScreen()
+        try testMermaidRenderSignalIgnoresStaleTokensAndEmptyDiagrams()
+        try testWorkflowParserParsesReviewFirstStepsAndFlowSummary()
+        try testWorkflowResolutionFallsBackOnMissingVariantAndWarns()
+        try testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps()
     }
 }
 
@@ -508,5 +1005,65 @@ public enum TrellisCoreTestRunner {
 
 @Test func subprocessRunnerLargeOutputDoesNotDeadlock() throws {
     try TrellisCoreTestRunner.testSubprocessRunnerLargeOutputDoesNotDeadlock()
+}
+
+@Test func notchEarWidthClampsNonFiniteAndOutOfRange() throws {
+    try TrellisCoreTestRunner.testNotchEarWidthClampsNonFiniteAndOutOfRange()
+}
+
+@Test func workspaceSelectionKeepsLiveProjectDuringStaleRefresh() throws {
+    try TrellisCoreTestRunner.testWorkspaceSelectionKeepsLiveProjectDuringStaleRefresh()
+}
+
+@Test func workspaceSelectionNormalizesPreferredPath() throws {
+    try TrellisCoreTestRunner.testWorkspaceSelectionNormalizesPreferredPath()
+}
+
+@Test func projectDetailsRefreshKeepsSelectedTask() throws {
+    try TrellisCoreTestRunner.testProjectDetailsRefreshKeepsSelectedTask()
+}
+
+@Test func autoFollowDoesNotStealWhileInspecting() throws {
+    try TrellisCoreTestRunner.testAutoFollowDoesNotStealWhileInspecting()
+}
+
+@Test func autoFollowStealsWhenAmbient() throws {
+    try TrellisCoreTestRunner.testAutoFollowStealsWhenAmbient()
+}
+
+@Test func notchHUDFollowsMouseOntoSecondaryDisplay() throws {
+    try TrellisCoreTestRunner.testNotchHUDFollowsMouseOntoSecondaryDisplay()
+}
+
+@Test func notchHUDStaysOnSecondaryWhenPointerIsThere() throws {
+    try TrellisCoreTestRunner.testNotchHUDStaysOnSecondaryWhenPointerIsThere()
+}
+
+@Test func simulatedNotchCutoutMatchesHardwareShape() throws {
+    try TrellisCoreTestRunner.testSimulatedNotchCutoutMatchesHardwareShape()
+}
+
+@Test func workflowResolverPrefersTaskThenDeveloperThenConfig() throws {
+    try TrellisCoreTestRunner.testWorkflowResolverPrefersTaskThenDeveloperThenConfig()
+}
+
+@Test func edgePillStaysOnPanelScreen() throws {
+    try TrellisCoreTestRunner.testEdgePillStaysOnPanelScreen()
+}
+
+@Test func mermaidRenderSignalIgnoresStaleTokensAndEmptyDiagrams() throws {
+    try TrellisCoreTestRunner.testMermaidRenderSignalIgnoresStaleTokensAndEmptyDiagrams()
+}
+
+@Test func workflowParserParsesReviewFirstStepsAndFlowSummary() throws {
+    try TrellisCoreTestRunner.testWorkflowParserParsesReviewFirstStepsAndFlowSummary()
+}
+
+@Test func workflowResolutionFallsBackOnMissingVariantAndWarns() throws {
+    try TrellisCoreTestRunner.testWorkflowResolutionFallsBackOnMissingVariantAndWarns()
+}
+
+@Test func gitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps() throws {
+    try TrellisCoreTestRunner.testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps()
 }
 #endif

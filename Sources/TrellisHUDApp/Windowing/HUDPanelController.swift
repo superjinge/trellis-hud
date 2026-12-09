@@ -306,7 +306,8 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
 
     public init(store: HUDStore) {
         self.store = store
-        let screen = ScreenGeometry.activeScreen() ?? NSScreen.screens.first
+        let screen = ScreenGeometry.targetScreen(mode: store.presentationMode, panelScreen: nil)
+            ?? NSScreen.screens.first
         let initialFrame: NSRect
         let initialMetrics: ScreenGeometry.NotchMetrics
         if let screen {
@@ -314,15 +315,26 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
                 mode: store.presentationMode,
                 anchor: store.edgeAnchor,
                 verticalRatio: store.edgeVerticalRatio,
+                notchEarWidth: CGFloat(store.notchEarWidth),
                 on: screen
             )
             initialMetrics = ScreenGeometry.notchMetrics(for: screen)
         } else {
-            initialFrame = NSRect(x: 200, y: 200, width: 248, height: 28)
+            let cutout = NotchHUDMetrics.cutout(
+                hasHardwareNotch: false,
+                hardwareWidth: 0,
+                hardwareHeight: 0
+            )
+            initialFrame = NSRect(
+                x: 200,
+                y: 200,
+                width: CGFloat(cutout.width + NotchEarWidth.defaultPoints * 2),
+                height: CGFloat(cutout.height)
+            )
             initialMetrics = ScreenGeometry.NotchMetrics(
                 hasHardwareNotch: false,
-                notchWidth: 0,
-                notchHeight: 28,
+                notchWidth: CGFloat(cutout.width),
+                notchHeight: CGFloat(cutout.height),
                 screenFrame: initialFrame,
                 visibleFrame: initialFrame
             )
@@ -472,6 +484,11 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             self?.updatePanelFrame(animated: true)
         }
 
+        store.onNotchLayoutChanged = { [weak self] in
+            guard let self, !self.store.isExpanded else { return }
+            self.updatePanelFrame(animated: true)
+        }
+
         store.onModalPresentationChanged = { [weak self] active in
             self?.setModalSuppressed(active)
         }
@@ -511,10 +528,8 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     }
 
     private func currentTargetScreen() -> NSScreen? {
-        if store.presentationMode == .notch {
-            return ScreenGeometry.activeScreen() ?? panel.screen ?? NSScreen.screens.first
-        }
-        return panel.screen ?? ScreenGeometry.activeScreen() ?? NSScreen.screens.first
+        ScreenGeometry.targetScreen(mode: store.presentationMode, panelScreen: panel.screen)
+            ?? NSScreen.screens.first
     }
 
     private func updateMetricsForTargetScreen() {
@@ -541,6 +556,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
                 mode: store.presentationMode,
                 anchor: store.edgeAnchor,
                 verticalRatio: store.edgeVerticalRatio,
+                notchEarWidth: CGFloat(store.notchEarWidth),
                 on: screen
             )
         }
@@ -673,6 +689,7 @@ private struct HUDRootContainerView: View {
                     NotchAmbientView(
                         store: store,
                         metrics: metricsState.metrics,
+                        earWidth: CGFloat(store.notchEarWidth),
                         onHoverChanged: onNotchHoverChanged,
                         onTap: onAmbientTap
                     )

@@ -66,7 +66,7 @@ run_direct_build_and_test() {
         swiftc -Onone -g -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
             ${APP_PARSE_FLAG[@]+"${APP_PARSE_FLAG[@]}"} \
             -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
-            -framework AppKit -framework SwiftUI -framework Carbon -framework CoreServices -framework UniformTypeIdentifiers -framework UserNotifications \
+            -framework AppKit -framework SwiftUI -framework WebKit -framework Carbon -framework CoreServices -framework UniformTypeIdentifiers -framework UserNotifications \
             -o "$DIRECT_DIR/TrellisHUD" \
             "${APP_SOURCES[@]}"
     else

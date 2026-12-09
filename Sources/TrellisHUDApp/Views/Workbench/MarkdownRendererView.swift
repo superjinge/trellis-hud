@@ -783,6 +783,15 @@ private struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let isChinese: Bool
 
+    private static func isMermaidLanguage(_ language: String?) -> Bool {
+        switch language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "mermaid", "mmd":
+            return true
+        default:
+            return false
+        }
+    }
+
     var body: some View {
         switch block {
         case .heading(_, let level, let text):
@@ -795,7 +804,11 @@ private struct MarkdownBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
         case .codeBlock(_, let language, let code):
-            MarkdownCodeBlockView(language: language, code: code, isChinese: isChinese)
+            if Self.isMermaidLanguage(language) {
+                MermaidDiagramView(source: code, isChinese: isChinese)
+            } else {
+                MarkdownCodeBlockView(language: language, code: code, isChinese: isChinese)
+            }
 
         case .checklist(_, let items):
             VStack(alignment: .leading, spacing: 5) {
@@ -896,7 +909,7 @@ private struct MarkdownBlockView: View {
 
 // MARK: - Code Block View with 1-Click Copy
 
-private struct MarkdownCodeBlockView: View {
+struct MarkdownCodeBlockView: View {
     let language: String?
     let code: String
     let isChinese: Bool

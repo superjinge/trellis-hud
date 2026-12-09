@@ -228,6 +228,7 @@ public final class HUDStore {
     public var docsSubMode: DocsSubMode = .taskDocs
     public var showMenuBarIcon: Bool
     public var workbenchSize: CGSize
+    public var notchEarWidth: Double
 
     public var language: AppLanguage {
         config.language
@@ -302,6 +303,7 @@ public final class HUDStore {
     public var onPresentationModeChanged: ((PresentationMode) -> Void)?
     public var onExpansionChanged: ((Bool) -> Void)?
     public var onEdgeAnchorChanged: ((EdgeAnchor) -> Void)?
+    public var onNotchLayoutChanged: (() -> Void)?
     public var onMenuBarVisibilityChanged: ((Bool) -> Void)?
     public var onLanguageChanged: ((L10n) -> Void)?
     public var onWatchedPathsChanged: (([String]) -> Void)?
@@ -326,6 +328,7 @@ public final class HUDStore {
     private static let showMenuBarIconDefaultsKey = "trellisHUD.showMenuBarIcon"
     private static let workbenchWidthDefaultsKey = "trellisHUD.workbenchWidth"
     private static let workbenchHeightDefaultsKey = "trellisHUD.workbenchHeight"
+    private static let notchEarWidthDefaultsKey = "trellisHUD.notchEarWidth"
     private static let maxActivityHistory = 60
 
     // MARK: Init
@@ -346,6 +349,15 @@ public final class HUDStore {
             width: savedW >= 640 ? savedW : 840,
             height: savedH >= 420 ? savedH : 580
         )
+        if UserDefaults.standard.object(forKey: Self.notchEarWidthDefaultsKey) != nil {
+            self.notchEarWidth = Double(
+                ScreenGeometry.clampNotchEarWidth(
+                    CGFloat(UserDefaults.standard.double(forKey: Self.notchEarWidthDefaultsKey))
+                )
+            )
+        } else {
+            self.notchEarWidth = Double(ScreenGeometry.defaultNotchEarWidth)
+        }
         // Hook statuses are loaded asynchronously on launch / Settings open to keep init non-blocking.
     }
 
@@ -509,6 +521,15 @@ public final class HUDStore {
         config.edgeAnchor = anchor
         persistConfig()
         onEdgeAnchorChanged?(anchor)
+    }
+
+    /// Persists the hardware-notch wing width. The camera cutout in the middle does not change.
+    public func setNotchEarWidth(_ width: Double) {
+        let clamped = Double(ScreenGeometry.clampNotchEarWidth(CGFloat(width)))
+        guard abs(notchEarWidth - clamped) >= 0.5 else { return }
+        notchEarWidth = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.notchEarWidthDefaultsKey)
+        onNotchLayoutChanged?()
     }
 
     public func setEdgeVerticalRatio(_ ratio: Double) {
@@ -720,12 +741,11 @@ public final class HUDStore {
             if self.projects != discovered {
                 self.projects = discovered
             }
-            let nextProjectPath: String?
-            if let preferred = preferredProjectPath, discovered.contains(where: { $0.path == preferred }) {
-                nextProjectPath = preferred
-            } else {
-                nextProjectPath = discovered.first?.path
-            }
+            let nextProjectPath = WorkspaceSelectionPolicy.resolvedProjectPath(
+                scanPreferred: preferredProjectPath,
+                livePreferred: self.selectedProjectPath,
+                discoveredPaths: discovered.map(\.path)
+            )
             if self.selectedProjectPath != nextProjectPath {
                 self.selectedProjectPath = nextProjectPath
             }
@@ -735,9 +755,12 @@ public final class HUDStore {
 
             let targetProject = self.selectedProjectPath
             let result = await Task.detached(priority: .userInitiated) {
-                let active = targetProject.map { currentProvider.scanActiveTasks($0) } ?? []
-                let specRefs = active.flatMap(\.artifacts.specRefs)
+                let rawActive = targetProject.map { currentProvider.scanActiveTasks($0) } ?? []
+                let specRefs = rawActive.flatMap(\.artifacts.specRefs)
                 let specsAndGit = targetProject.map { currentProvider.scanSpecsAndGit($0, specRefs) } ?? ([], nil)
+                let active = targetProject.map {
+                    ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
+                } ?? rawActive
                 let channels = currentProvider.scanChannels()
                 let archived = shouldLoadHistory ? (targetProject.map { currentProvider.scanArchivedTasks($0) } ?? []) : nil
                 let journals = shouldLoadHistory ? (targetProject.map { currentProvider.scanJournals($0) } ?? []) : nil
@@ -746,10 +769,15 @@ public final class HUDStore {
             }.value
             guard !Task.isCancelled else { return }
 
+            if self.channels != result.3 { self.channels = result.3 }
+            guard self.selectedProjectPath == targetProject else {
+                if self.isRefreshing { self.isRefreshing = false }
+                return
+            }
+
             if self.activeTasks != result.0 { self.activeTasks = result.0 }
             if self.specs != result.1 { self.specs = result.1 }
             if self.gitStatus != result.2 { self.gitStatus = result.2 }
-            if self.channels != result.3 { self.channels = result.3 }
 
             if let archived = result.4, let journals = result.5, let memory = result.6 {
                 if self.archivedTasks != archived { self.archivedTasks = archived }
@@ -761,9 +789,10 @@ public final class HUDStore {
                 self.historyDirty = true
             }
 
-            if self.selectedTaskId == nil || !self.activeTasks.contains(where: { $0.id == self.selectedTaskId }) {
-                self.selectedTaskId = self.activeTasks.first?.id
-            }
+            self.selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+                preferred: self.selectedTaskId,
+                availableIds: self.activeTasks.map(\.id)
+            )
             if self.selectedSpecPath == nil || !self.specs.contains(where: { $0.relativePath == self.selectedSpecPath }) {
                 self.selectedSpecPath = self.specs.first?.relativePath
             }
@@ -792,15 +821,19 @@ public final class HUDStore {
 
         projectDetailTask = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                let active = targetProject.map { currentProvider.scanActiveTasks($0) } ?? []
-                let specRefs = active.flatMap(\.artifacts.specRefs)
+                let rawActive = targetProject.map { currentProvider.scanActiveTasks($0) } ?? []
+                let specRefs = rawActive.flatMap(\.artifacts.specRefs)
                 let specsAndGit = targetProject.map { currentProvider.scanSpecsAndGit($0, specRefs) } ?? ([], nil)
+                let active = targetProject.map {
+                    ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
+                } ?? rawActive
                 let archived = shouldLoadHistory ? (targetProject.map { currentProvider.scanArchivedTasks($0) } ?? []) : nil
                 let journals = shouldLoadHistory ? (targetProject.map { currentProvider.scanJournals($0) } ?? []) : nil
                 let memory = shouldLoadHistory ? currentProvider.searchMemory(query, targetProject) : nil
                 return (active, specsAndGit.0, specsAndGit.1, archived, journals, memory)
             }.value
             guard !Task.isCancelled, let self else { return }
+            guard self.selectedProjectPath == targetProject else { return }
 
             if self.activeTasks != result.0 { self.activeTasks = result.0 }
             if self.specs != result.1 { self.specs = result.1 }
@@ -815,7 +848,10 @@ public final class HUDStore {
                 self.historyDirty = true
             }
 
-            self.selectedTaskId = self.activeTasks.first?.id
+            self.selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+                preferred: self.selectedTaskId,
+                availableIds: self.activeTasks.map(\.id)
+            )
             self.selectedSpecPath = self.specs.first?.relativePath
             if let doc = self.selectedTask?.artifacts.documentPaths.first {
                 self.loadDocument(doc)
@@ -1066,17 +1102,21 @@ public final class HUDStore {
             }
         }
 
-        // Auto-follow focus when enabled
-        if config.autoFollowFocus, !normalizedProject.isEmpty {
-            if selectedProjectPath != normalizedProject, projects.contains(where: { $0.path == normalizedProject }) {
-                selectedProjectPath = normalizedProject
-                refreshSelectedProjectDetails()
-            }
-            if let taskId = normalizedEvent.taskId,
-               let match = activeTasks.first(where: { $0.dir == taskId || $0.record.id == taskId }),
-               selectedTaskId != match.id {
-                selectedTaskId = match.id
-            }
+        // Auto-follow focus only while the workbench is collapsed. Inspecting a task must stay pinned.
+        if WorkspaceSelectionPolicy.shouldFollowHookFocus(
+            autoFollowFocus: config.autoFollowFocus,
+            isInspecting: isExpanded,
+            currentProjectPath: selectedProjectPath,
+            hookProjectPath: normalizedProject,
+            knownProjectPaths: projects.map(\.path)
+        ) {
+            selectedProjectPath = normalizedProject
+            refreshSelectedProjectDetails()
+        }
+        if config.autoFollowFocus, !isExpanded, let taskId = normalizedEvent.taskId,
+           let match = activeTasks.first(where: { $0.dir == taskId || $0.record.id == taskId }),
+           selectedTaskId != match.id {
+            selectedTaskId = match.id
         }
     }
 

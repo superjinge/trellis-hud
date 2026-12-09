@@ -83,6 +83,8 @@ public struct SettingsPopoverView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
+            notchWingControl(l10n: l10n)
+
             HStack {
                 Text(l10n.t("Edge Anchor", "吸边位置"))
                     .font(.system(size: 11.5))
@@ -123,6 +125,48 @@ public struct SettingsPopoverView: View {
                 .font(.system(size: 11.5))
                 .toggleStyle(.switch)
                 .controlSize(.small)
+        }
+    }
+
+    private func notchWingControl(l10n: L10n) -> some View {
+        let widthBinding = Binding<Double>(
+            get: { store.notchEarWidth },
+            set: { store.setNotchEarWidth($0) }
+        )
+        let enabled = store.presentationMode == .notch
+        let points = Int(store.notchEarWidth.rounded())
+        let isDefault = abs(store.notchEarWidth - Double(ScreenGeometry.defaultNotchEarWidth)) < 0.5
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(l10n.t("Notch Wings", "刘海两侧"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(enabled ? .primary : .secondary)
+                Spacer()
+                Text(l10n.t("\(points) pt each", "两侧各 \(points) pt"))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Button(l10n.t("Default", "默认")) {
+                    store.setNotchEarWidth(Double(ScreenGeometry.defaultNotchEarWidth))
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10.5))
+                .disabled(!enabled || isDefault)
+            }
+            Slider(
+                value: widthBinding,
+                in: Double(ScreenGeometry.minNotchEarWidth)...Double(ScreenGeometry.maxNotchEarWidth),
+                step: 2
+            )
+            .controlSize(.small)
+            .disabled(!enabled)
+            Text(l10n.t(
+                "Applies when the notch is collapsed. Only the wings change; the camera cutout stays put.",
+                "收起后生效。只改摄像头左右两侧，中间仍贴住系统刘海。"
+            ))
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 

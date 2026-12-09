@@ -338,34 +338,178 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
     }
 }
 
-// MARK: - Workflow Phase, Checklists, Artifacts & Snapshot
+// MARK: - Workflow Phase, Dynamic Workflow Definition, Checklists, Artifacts & Snapshot
 
+/// Canonical Trellis task lifecycle phases:
+/// `Plan (Phase 1) → Execute (Phase 2) → Finish (Phase 3) → Archive`.
 public enum WorkflowPhase: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
-    case explore
     case plan
-    case implement
-    case check
+    case execute
+    case finish
     case archive
 
     public var label: String {
         switch self {
-        case .explore: return "Explore"
         case .plan: return "Plan"
-        case .implement: return "Implement"
-        case .check: return "Check"
+        case .execute: return "Execute"
+        case .finish: return "Finish"
         case .archive: return "Archive"
         }
     }
 
     public var order: Int {
         switch self {
-        case .explore: return 0
-        case .plan: return 1
-        case .implement: return 2
-        case .check: return 3
-        case .archive: return 4
+        case .plan: return 0
+        case .execute: return 1
+        case .finish: return 2
+        case .archive: return 3
         }
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch raw {
+        case "plan", "explore":
+            self = .plan
+        case "execute", "implement", "check":
+            self = .execute
+        case "finish":
+            self = .finish
+        case "archive":
+            self = .archive
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown WorkflowPhase value: \(raw)"
+            )
+        }
+    }
+}
+
+public enum WorkflowStepRequirement: String, Sendable, Codable, Equatable, Hashable {
+    case required
+    case optional
+    case onDemand = "on_demand"
+    case info
+}
+
+public enum WorkflowStepState: String, Sendable, Codable, Equatable, Hashable {
+    case done
+    case active
+    case pending
+    case optional
+}
+
+public struct WorkflowStepDefinition: Sendable, Codable, Equatable, Identifiable, Hashable {
+    public var id: String
+    public var title: String
+    public var detail: String?
+    public var requirement: WorkflowStepRequirement
+    public var isRepeatable: Bool
+
+    public init(
+        id: String,
+        title: String,
+        detail: String? = nil,
+        requirement: WorkflowStepRequirement = .info,
+        isRepeatable: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.requirement = requirement
+        self.isRepeatable = isRepeatable
+    }
+}
+
+public struct WorkflowPhaseDefinition: Sendable, Codable, Equatable, Identifiable, Hashable {
+    public var id: String
+    public var number: Int
+    public var title: String
+    public var mappedPhase: WorkflowPhase
+    public var steps: [WorkflowStepDefinition]
+
+    public init(
+        id: String? = nil,
+        number: Int,
+        title: String,
+        mappedPhase: WorkflowPhase,
+        steps: [WorkflowStepDefinition] = []
+    ) {
+        self.id = id ?? "phase-\(number)"
+        self.number = number
+        self.title = title
+        self.mappedPhase = mappedPhase
+        self.steps = steps
+    }
+}
+
+public struct WorkflowDefinition: Sendable, Codable, Equatable, Hashable {
+    public var id: String?
+    public var sourcePath: String
+    public var phases: [WorkflowPhaseDefinition]
+    public var inProgressFlowSummary: String?
+    public var isParsedFromFile: Bool
+    public var warning: String?
+
+    public init(
+        id: String? = nil,
+        sourcePath: String = ".trellis/workflow.md",
+        phases: [WorkflowPhaseDefinition],
+        inProgressFlowSummary: String? = nil,
+        isParsedFromFile: Bool = false,
+        warning: String? = nil
+    ) {
+        self.id = id
+        self.sourcePath = sourcePath
+        self.phases = phases
+        self.inProgressFlowSummary = inProgressFlowSummary
+        self.isParsedFromFile = isParsedFromFile
+        self.warning = warning
+    }
+
+    public static let canonicalFallback = WorkflowDefinition(
+        id: nil,
+        sourcePath: ".trellis/workflow.md",
+        phases: [
+            WorkflowPhaseDefinition(
+                number: 1,
+                title: "Plan",
+                mappedPhase: .plan,
+                steps: [
+                    WorkflowStepDefinition(id: "1.0", title: "Create task", requirement: .required),
+                    WorkflowStepDefinition(id: "1.1", title: "Requirement exploration", requirement: .required, isRepeatable: true),
+                    WorkflowStepDefinition(id: "1.2", title: "Research", requirement: .optional, isRepeatable: true),
+                    WorkflowStepDefinition(id: "1.3", title: "Configure context", requirement: .required),
+                    WorkflowStepDefinition(id: "1.4", title: "Activate task", requirement: .required),
+                ]
+            ),
+            WorkflowPhaseDefinition(
+                number: 2,
+                title: "Execute",
+                mappedPhase: .execute,
+                steps: [
+                    WorkflowStepDefinition(id: "2.1", title: "Implement", requirement: .required, isRepeatable: true),
+                    WorkflowStepDefinition(id: "2.2", title: "Quality check", requirement: .required, isRepeatable: true),
+                    WorkflowStepDefinition(id: "2.3", title: "Rollback", requirement: .onDemand),
+                ]
+            ),
+            WorkflowPhaseDefinition(
+                number: 3,
+                title: "Finish",
+                mappedPhase: .finish,
+                steps: [
+                    WorkflowStepDefinition(id: "3.2", title: "Debug retrospective", requirement: .onDemand),
+                    WorkflowStepDefinition(id: "3.3", title: "Spec update", requirement: .required),
+                    WorkflowStepDefinition(id: "3.4", title: "Commit changes", requirement: .required),
+                    WorkflowStepDefinition(id: "3.5", title: "Wrap-up reminder", requirement: .info),
+                ]
+            ),
+        ],
+        inProgressFlowSummary: nil,
+        isParsedFromFile: false
+    )
 }
 
 public struct ChecklistItem: Sendable, Codable, Equatable, Identifiable, Hashable {
@@ -397,6 +541,8 @@ public struct TaskArtifacts: Sendable, Codable, Equatable, Hashable {
     public var hasPrd: Bool
     public var hasDesign: Bool
     public var hasImplement: Bool
+    public var hasImplContextManifest: Bool
+    public var hasCheckContextManifest: Bool
     public var researchCount: Int
     public var implContextCount: Int
     public var checkContextCount: Int
@@ -410,6 +556,8 @@ public struct TaskArtifacts: Sendable, Codable, Equatable, Hashable {
         hasPrd: Bool = false,
         hasDesign: Bool = false,
         hasImplement: Bool = false,
+        hasImplContextManifest: Bool = false,
+        hasCheckContextManifest: Bool = false,
         researchCount: Int = 0,
         implContextCount: Int = 0,
         checkContextCount: Int = 0,
@@ -422,6 +570,8 @@ public struct TaskArtifacts: Sendable, Codable, Equatable, Hashable {
         self.hasPrd = hasPrd
         self.hasDesign = hasDesign
         self.hasImplement = hasImplement
+        self.hasImplContextManifest = hasImplContextManifest
+        self.hasCheckContextManifest = hasCheckContextManifest
         self.researchCount = researchCount
         self.implContextCount = implContextCount
         self.checkContextCount = checkContextCount
@@ -444,6 +594,9 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
     public var record: TaskRecord
     public var phase: WorkflowPhase
     public var phaseWarning: String?
+    public var workflowDefinition: WorkflowDefinition
+    public var committedOnBranchCount: Int
+    public var isTaskBranchClean: Bool?
     public var checklist: [ChecklistItem]
     public var progress: Double
     public var artifacts: TaskArtifacts
@@ -474,8 +627,11 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
         dir: String,
         archived: Bool = false,
         record: TaskRecord,
-        phase: WorkflowPhase = .explore,
+        phase: WorkflowPhase = .plan,
         phaseWarning: String? = nil,
+        workflowDefinition: WorkflowDefinition = .canonicalFallback,
+        committedOnBranchCount: Int = 0,
+        isTaskBranchClean: Bool? = nil,
         checklist: [ChecklistItem] = [],
         progress: Double = 0.0,
         artifacts: TaskArtifacts = TaskArtifacts(),
@@ -491,6 +647,9 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
         self.record = record
         self.phase = phase
         self.phaseWarning = phaseWarning
+        self.workflowDefinition = workflowDefinition
+        self.committedOnBranchCount = committedOnBranchCount
+        self.isTaskBranchClean = isTaskBranchClean
         self.checklist = checklist
         self.progress = progress
         self.artifacts = artifacts
@@ -597,5 +756,69 @@ public struct HUDConfig: Sendable, Codable, Equatable {
         self.selectedProjectPath = try c.decodeIfPresent(String.self, forKey: .selectedProjectPath)
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.language = (try? c.decodeIfPresent(AppLanguage.self, forKey: .language)) ?? .system
+    }
+}
+
+/// Width of each wing beside the hardware camera cutout, in points.
+public enum NotchEarWidth: Sendable {
+    public static let defaultPoints: Double = 96
+    public static let minimumPoints: Double = 72
+    public static let maximumPoints: Double = 160
+
+    public static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultPoints }
+        return min(max(value, minimumPoints), maximumPoints)
+    }
+}
+
+/// Collapsed Notch HUD cutout. Hardware screens use the camera hole; others get a simulated top-center notch.
+public enum NotchHUDMetrics: Sendable {
+    public static let simulatedCutoutWidth: Double = 180
+    public static let minimumHeight: Double = 32
+
+    public static func cutout(
+        hasHardwareNotch: Bool,
+        hardwareWidth: Double,
+        hardwareHeight: Double
+    ) -> (width: Double, height: Double) {
+        if hasHardwareNotch {
+            return (hardwareWidth, max(hardwareHeight, minimumHeight))
+        }
+        return (simulatedCutoutWidth, minimumHeight)
+    }
+}
+
+/// Messages posted by the offscreen mermaid page. A mismatched token is ignored so a timed-out
+/// render cannot complete the next diagram.
+public enum MermaidRenderSignal: Equatable, Sendable {
+    case ready
+    case diagram(width: Double, height: Double)
+    case failed(String)
+    case ignore
+}
+
+public enum MermaidRenderSignalParser {
+    public static func parse(
+        type: String,
+        width: Double,
+        height: Double,
+        message: String,
+        token: Int,
+        activeToken: Int
+    ) -> MermaidRenderSignal {
+        if type == "ready" {
+            return .ready
+        }
+        guard token == activeToken else { return .ignore }
+        switch type {
+        case "size":
+            guard width >= 24, height >= 24 else { return .failed("empty diagram") }
+            return .diagram(width: width, height: height)
+        case "error":
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(trimmed.isEmpty ? "render failed" : trimmed)
+        default:
+            return .ignore
+        }
     }
 }

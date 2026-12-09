@@ -38,21 +38,38 @@ public struct L10n: Sendable, Equatable {
 
     public func phaseLabel(_ phase: WorkflowPhase) -> String {
         switch phase {
-        case .explore: return t("Explore", "探索")
         case .plan: return t("Plan", "规划")
-        case .implement: return t("Implement", "实施")
-        case .check: return t("Check", "校验")
+        case .execute: return t("Execute", "执行")
+        case .finish: return t("Finish", "收尾")
         case .archive: return t("Archive", "归档")
         }
     }
 
     public func shortPhaseLabel(_ phase: WorkflowPhase) -> String {
         switch phase {
-        case .explore: return t("Explore", "探索")
         case .plan: return t("Plan", "规划")
-        case .implement: return t("Impl", "实施")
-        case .check: return t("Check", "校验")
+        case .execute: return t("Exec", "执行")
+        case .finish: return t("Finish", "收尾")
         case .archive: return t("Archive", "归档")
+        }
+    }
+
+    public func phaseDefinitionLabel(_ definition: WorkflowPhaseDefinition) -> String {
+        let lower = definition.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "plan": return t("Plan", "规划")
+        case "execute": return t("Execute", "执行")
+        case "finish": return t("Finish", "收尾")
+        default: return definition.title
+        }
+    }
+
+    public func stepRequirementLabel(_ requirement: WorkflowStepRequirement) -> String? {
+        switch requirement {
+        case .required: return t("required", "必选")
+        case .optional: return t("optional", "可选")
+        case .onDemand: return t("on demand", "按需")
+        case .info: return nil
         }
     }
 

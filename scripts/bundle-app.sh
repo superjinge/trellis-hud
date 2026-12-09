@@ -50,7 +50,7 @@ build_with_direct_swiftc() {
     swiftc -O -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
         ${APP_PARSE_FLAG[@]+"${APP_PARSE_FLAG[@]}"} \
         -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
-        -framework AppKit -framework SwiftUI -framework Carbon -framework CoreServices -framework UniformTypeIdentifiers -framework UserNotifications \
+        -framework AppKit -framework SwiftUI -framework WebKit -framework Carbon -framework CoreServices -framework UniformTypeIdentifiers -framework UserNotifications \
         -o "$DIRECT_DIR/TrellisHUD" \
         "${APP_SOURCES[@]}"
 
@@ -90,6 +90,9 @@ if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
 fi
 if [[ -d "$ROOT_DIR/Resources/templates" ]]; then
     cp -R "$ROOT_DIR/Resources/templates" "$CONTENTS_DIR/Resources/templates"
+fi
+if [[ -d "$ROOT_DIR/Resources/mermaid" ]]; then
+    cp -R "$ROOT_DIR/Resources/mermaid" "$CONTENTS_DIR/Resources/mermaid"
 fi
 
 shopt -s nullglob

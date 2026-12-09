@@ -267,6 +267,64 @@ public enum SpecAndGitAnalyzer: Sendable {
         )
     }
 
+    /// Counts commits on `branch` beyond `baseBranch`, taking the minimum across `origin/<baseBranch>`
+    /// and `<baseBranch>` (whichever refs exist) so stale local or remote tracking bases never inflate
+    /// the count and already-pushed feature branches still report their commits accurately.
+    public static func countCommitsAhead(
+        projectPath: String,
+        baseBranch: String,
+        branch: String,
+        timeoutSeconds: Double = 1.5
+    ) -> Int? {
+        let trimmedBase = baseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSafeGitRef(trimmedBase),
+              isSafeGitRef(trimmedBranch),
+              trimmedBase != trimmedBranch
+        else { return nil }
+
+        let normalized = ConfigStore.normalizePath(projectPath)
+        let baseCandidates: [String]
+        if trimmedBase.hasPrefix("origin/") || trimmedBase.hasPrefix("refs/") {
+            baseCandidates = [trimmedBase]
+        } else {
+            baseCandidates = ["origin/\(trimmedBase)", trimmedBase]
+        }
+
+        var bestCount: Int?
+        for baseRef in baseCandidates {
+            guard let out = runGit(
+                args: ["rev-list", "--count", "\(baseRef)..\(trimmedBranch)"],
+                cwd: normalized,
+                timeoutSeconds: timeoutSeconds
+            ) else { continue }
+            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let count = Int(trimmed), count >= 0 {
+                bestCount = bestCount.map { min($0, count) } ?? count
+            }
+        }
+        return bestCount
+    }
+
+    public static func isSafeGitRef(_ ref: String) -> Bool {
+        guard !ref.isEmpty,
+              !ref.hasPrefix("-"),
+              !ref.hasPrefix("/"),
+              !ref.hasPrefix("."),
+              !ref.hasSuffix("/"),
+              !ref.hasSuffix("."),
+              !ref.hasSuffix(".lock"),
+              !ref.contains(".."),
+              !ref.contains("@{"),
+              !ref.contains("//")
+        else { return false }
+
+        let forbidden: Set<Character> = [" ", "\t", "\n", "\r", "\\", "~", "^", ":", "?", "*", "["]
+        return !ref.contains { ch in
+            forbidden.contains(ch) || ch.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+        }
+    }
+
     // MARK: - Private Helpers
 
     private static func evaluateSpecHealth(content: String) -> (lineCount: Int, isEmptyTemplate: Bool) {

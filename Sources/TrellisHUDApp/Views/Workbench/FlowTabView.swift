@@ -6,6 +6,8 @@ struct FlowTabView: View {
 
     @State private var expandedChecklistGroups: Set<String> = ["implement.md", "prd.md"]
     @State private var showActionOutput = false
+    @State private var inspectedPhaseId: String?
+    @State private var showAllWorkflowSteps = false
 
     var body: some View {
         let l10n = store.l10n
@@ -40,6 +42,9 @@ struct FlowTabView: View {
                 showActionOutput = true
             }
         }
+        .onChange(of: store.selectedTask?.id) { _, _ in
+            inspectedPhaseId = nil
+        }
     }
 
     // MARK: - No Task Empty State
@@ -64,66 +69,106 @@ struct FlowTabView: View {
         }
     }
 
-    // MARK: - 5-Step Real Workflow Pipeline
+    // MARK: - Dynamic Workflow Pipeline (Parsed from Active workflow.md / workflows/<id>.md)
 
     private func pipelineCard(task: TaskSnapshot, l10n: L10n) -> some View {
-        WorkbenchCard(
+        let definition = task.workflowDefinition
+        let phases = definition.phases.isEmpty ? WorkflowDefinition.canonicalFallback.phases : definition.phases
+        let stepStates = WorkflowParser.evaluateStepStates(for: task)
+        let activePhaseDef = phases.first(where: { $0.mappedPhase == task.phase }) ?? phases.last
+        let inspectedPhaseDef = inspectedPhaseId.flatMap { id in phases.first(where: { $0.id == id }) } ?? activePhaseDef
+
+        return WorkbenchCard(
             title: l10n.t("Workflow Pipeline", "工作流阶段"),
             systemImage: "point.3.connected.trianglepath.dotted"
         ) {
             HStack(spacing: 6) {
                 StatusPill(text: task.record.priority, color: priorityColor(task.record.priority))
                 StatusPill(text: task.record.status, color: task.isDone ? .green : .blue)
+                workflowSourcePill(task: task, l10n: l10n)
                 if let pkg = task.record.package, !pkg.isEmpty {
                     StatusPill(text: pkg, color: .secondary)
                 }
             }
         } content: {
+            // Top phase stepper (parsed phases + Archive milestone)
             HStack(spacing: 0) {
-                ForEach(Array(WorkflowPhase.allCases.enumerated()), id: \.element) { idx, phase in
-                    let isDoneStep = task.isDone || phase.order < task.phase.order
-                    let isCurrent = !task.isDone && phase == task.phase
+                ForEach(Array(phases.enumerated()), id: \.element.id) { idx, phaseDef in
+                    let isDoneStep = task.archived || phaseDef.mappedPhase.order < task.phase.order
+                    let isCurrent = !task.archived && phaseDef.mappedPhase == task.phase
+                    let isInspected = !showAllWorkflowSteps && inspectedPhaseDef?.id == phaseDef.id && !isCurrent
 
-                    HStack(spacing: 5) {
-                        ZStack {
-                            Circle()
-                                .fill(
-                                    isDoneStep
-                                        ? Color.green.opacity(0.2)
-                                        : (isCurrent ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.08))
-                                )
-                                .frame(width: 20, height: 20)
-                            if isDoneStep {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(.green)
-                            } else {
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
-                            }
+                    Button {
+                        showAllWorkflowSteps = false
+                        if inspectedPhaseId == phaseDef.id {
+                            inspectedPhaseId = nil
+                        } else {
+                            inspectedPhaseId = phaseDef.id
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            ZStack {
+                                Circle()
+                                    .fill(
+                                        isDoneStep
+                                            ? Color.green.opacity(0.2)
+                                            : (isCurrent ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.08))
+                                    )
+                                    .frame(width: 20, height: 20)
+                                if isDoneStep {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .foregroundStyle(.green)
+                                } else {
+                                    Text("\(phaseDef.number)")
+                                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                                }
+                            }
 
-                        Text(l10n.phaseLabel(phase))
-                            .font(.system(size: 11.5, weight: isCurrent ? .semibold : .medium))
-                            .foregroundStyle(isCurrent ? .primary : .secondary)
-                            .lineLimit(1)
+                            Text(l10n.phaseDefinitionLabel(phaseDef))
+                                .font(.system(size: 11.5, weight: (isCurrent || isInspected) ? .semibold : .medium))
+                                .foregroundStyle((isCurrent || isInspected) ? .primary : .secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
-                    .background(
-                        isCurrent ? Color.accentColor.opacity(0.12) : Color.clear,
-                        in: Capsule()
+                    .buttonStyle(
+                        InteractiveSurfaceButtonStyle(
+                            isSelected: isCurrent || isInspected,
+                            isCapsule: true,
+                            selectedFill: isCurrent ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.07),
+                            selectedBorder: isInspected ? Color.accentColor.opacity(0.45) : .clear
+                        )
                     )
+                    .help(l10n.t("Click to inspect Phase \(phaseDef.number) steps", "点击查看阶段 \(phaseDef.number) 具体步骤"))
 
-                    if idx < WorkflowPhase.allCases.count - 1 {
-                        Rectangle()
-                            .fill(isDoneStep ? Color.green.opacity(0.45) : Color.primary.opacity(0.14))
-                            .frame(height: 1)
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 2)
+                    Rectangle()
+                        .fill(isDoneStep ? Color.green.opacity(0.45) : Color.primary.opacity(0.14))
+                        .frame(height: 1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 2)
+
+                    if idx == phases.count - 1 {
+                        archiveMilestoneBadge(
+                            stepNumber: (phases.last?.number ?? phases.count) + 1,
+                            isArchived: task.archived,
+                            l10n: l10n
+                        )
                     }
                 }
+            }
+
+            // Real workflow steps parsed from the active workflow file
+            if let currentInspect = inspectedPhaseDef, phases.contains(where: { !$0.steps.isEmpty }) {
+                workflowStepsPanel(
+                    task: task,
+                    phases: phases,
+                    inspectedPhase: currentInspect,
+                    stepStates: stepStates,
+                    l10n: l10n
+                )
             }
 
             if let warning = task.phaseWarning, !warning.isEmpty {
@@ -141,22 +186,240 @@ struct FlowTabView: View {
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
             }
 
-            HStack(spacing: 6) {
-                artifactChip(l10n.t("PRD", "需求 PRD"), ready: task.artifacts.hasPrd)
-                artifactChip(l10n.t("Design", "设计"), ready: task.artifacts.hasDesign)
-                artifactChip(l10n.t("Implement", "实施"), ready: task.artifacts.hasImplement)
-                if task.artifacts.researchCount > 0 {
-                    StatusPill(text: l10n.t("Research ×\(task.artifacts.researchCount)", "调研 ×\(task.artifacts.researchCount)"), color: .secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    artifactChip(l10n.t("PRD", "需求 PRD"), ready: task.artifacts.hasPrd)
+                    artifactChip(l10n.t("Design", "设计"), ready: task.artifacts.hasDesign)
+                    artifactChip(l10n.t("Implement", "实施"), ready: task.artifacts.hasImplement)
+                    if task.artifacts.researchCount > 0 {
+                        StatusPill(text: l10n.t("Research ×\(task.artifacts.researchCount)", "调研 ×\(task.artifacts.researchCount)"), color: .secondary)
+                    }
+                    if task.artifacts.implContextCount > 0 {
+                        StatusPill(text: l10n.t("Impl Ctx \(task.artifacts.implContextCount)", "实施上下文 \(task.artifacts.implContextCount)"), color: .secondary)
+                    }
+                    if task.artifacts.checkContextCount > 0 {
+                        StatusPill(text: l10n.t("Check Ctx \(task.artifacts.checkContextCount)", "校验上下文 \(task.artifacts.checkContextCount)"), color: .secondary)
+                    }
+                    if task.committedOnBranchCount > 0 {
+                        switch task.isTaskBranchClean {
+                        case .some(true):
+                            StatusPill(
+                                text: l10n.t("\(task.committedOnBranchCount) committed", "已提交 \(task.committedOnBranchCount)"),
+                                color: .green,
+                                systemImage: "checkmark.circle.fill"
+                            )
+                        case .some(false):
+                            StatusPill(
+                                text: l10n.t("\(task.committedOnBranchCount) commits · dirty", "已提交 \(task.committedOnBranchCount) · 有改动"),
+                                color: .orange,
+                                systemImage: "arrow.triangle.branch"
+                            )
+                        case .none:
+                            StatusPill(
+                                text: l10n.t("\(task.committedOnBranchCount) on branch", "分支已有 \(task.committedOnBranchCount) 提交"),
+                                color: .secondary,
+                                systemImage: "arrow.triangle.branch"
+                            )
+                        }
+                    }
                 }
-                if task.artifacts.implContextCount > 0 {
-                    StatusPill(text: l10n.t("Impl Ctx \(task.artifacts.implContextCount)", "实施上下文 \(task.artifacts.implContextCount)"), color: .secondary)
-                }
-                if task.artifacts.checkContextCount > 0 {
-                    StatusPill(text: l10n.t("Check Ctx \(task.artifacts.checkContextCount)", "校验上下文 \(task.artifacts.checkContextCount)"), color: .secondary)
-                }
-                Spacer(minLength: 0)
             }
         }
+    }
+
+    @ViewBuilder
+    private func workflowSourcePill(task: TaskSnapshot, l10n: L10n) -> some View {
+        let label = task.workflowDefinition.id ?? l10n.t("default", "默认流程")
+        let pill = StatusPill(
+            text: label,
+            color: task.workflowDefinition.id != nil ? .purple : .secondary,
+            systemImage: "point.3.connected.trianglepath.dotted"
+        )
+        if task.workflowDefinition.isParsedFromFile {
+            let fullPath = (task.projectPath as NSString).appendingPathComponent(task.workflowDefinition.sourcePath)
+            Button {
+                store.openInEditor(path: fullPath)
+            } label: {
+                pill
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+            .help(l10n.t("Open \(task.workflowDefinition.sourcePath)", "打开 \(task.workflowDefinition.sourcePath)"))
+        } else {
+            pill
+                .help(l10n.t("Built-in Trellis workflow fallback", "内置默认 Trellis 工作流"))
+        }
+    }
+
+    private func archiveMilestoneBadge(stepNumber: Int, isArchived: Bool, l10n: L10n) -> some View {
+        HStack(spacing: 5) {
+            ZStack {
+                Circle()
+                    .fill(isArchived ? Color.green.opacity(0.2) : Color.primary.opacity(0.08))
+                    .frame(width: 20, height: 20)
+                if isArchived {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(.green)
+                } else {
+                    Text("\(stepNumber)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(l10n.phaseLabel(.archive))
+                .font(.system(size: 11.5, weight: isArchived ? .semibold : .medium))
+                .foregroundStyle(isArchived ? .primary : .secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+    }
+
+    private func workflowStepsPanel(
+        task: TaskSnapshot,
+        phases: [WorkflowPhaseDefinition],
+        inspectedPhase: WorkflowPhaseDefinition,
+        stepStates: [String: WorkflowStepState],
+        l10n: L10n
+    ) -> some View {
+        let displayedPhases = showAllWorkflowSteps ? phases : [inspectedPhase]
+        let isInspectingNonCurrent = !showAllWorkflowSteps && !task.archived && inspectedPhase.mappedPhase != task.phase
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(
+                    showAllWorkflowSteps
+                        ? l10n.t("All Workflow Steps", "完整工作流步骤")
+                        : l10n.t(
+                            "Phase \(inspectedPhase.number) · \(l10n.phaseDefinitionLabel(inspectedPhase))",
+                            "阶段 \(inspectedPhase.number) · \(l10n.phaseDefinitionLabel(inspectedPhase))"
+                        )
+                )
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+                if isInspectingNonCurrent {
+                    Button {
+                        inspectedPhaseId = nil
+                    } label: {
+                        Text(l10n.t("Back to current", "回到当前阶段"))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                    }
+                    .buttonStyle(InteractiveSurfaceButtonStyle(cornerRadius: 4))
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    showAllWorkflowSteps.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(showAllWorkflowSteps ? l10n.t("Current only", "仅看当前") : l10n.t("All steps", "全部步骤"))
+                            .font(.system(size: 10, weight: .medium))
+                        Image(systemName: showAllWorkflowSteps ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(cornerRadius: 4))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(displayedPhases) { phaseDef in
+                    if showAllWorkflowSteps {
+                        Text("Phase \(phaseDef.number) · \(l10n.phaseDefinitionLabel(phaseDef))")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(phaseDef.mappedPhase == task.phase && !task.archived ? Color.accentColor : Color.secondary)
+                            .padding(.top, phaseDef.id == displayedPhases.first?.id ? 0 : 4)
+                    }
+
+                    ForEach(phaseDef.steps) { step in
+                        let state = stepStates[step.id] ?? .pending
+                        workflowStepRow(step: step, state: state, l10n: l10n)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func workflowStepRow(step: WorkflowStepDefinition, state: WorkflowStepState, l10n: L10n) -> some View {
+        let iconName: String
+        let iconColor: Color
+        switch state {
+        case .done:
+            iconName = "checkmark.circle.fill"
+            iconColor = .green
+        case .active:
+            iconName = "arrowtriangle.right.circle.fill"
+            iconColor = .accentColor
+        case .pending:
+            iconName = "circle"
+            iconColor = .secondary
+        case .optional:
+            iconName = "circle.dashed"
+            iconColor = .secondary.opacity(0.65)
+        }
+
+        let tooltipText = step.detail.map { "\(step.id) \(step.title) — \($0)" } ?? "\(step.id) \(step.title)"
+
+        return HStack(alignment: .center, spacing: 6) {
+            Image(systemName: iconName)
+                .font(.system(size: 10.5))
+                .foregroundStyle(iconColor)
+                .frame(width: 13)
+
+            Text(step.id)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(state == .active ? Color.accentColor : Color.secondary)
+                .frame(minWidth: 26, alignment: .leading)
+
+            Text(step.title)
+                .font(.system(size: 11, weight: state == .active ? .semibold : .regular))
+                .foregroundStyle(
+                    state == .optional
+                        ? Color.secondary
+                        : (state == .done ? Color.primary.opacity(0.75) : Color.primary)
+                )
+                .lineLimit(1)
+
+            if let detail = step.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 4)
+
+            if let reqText = l10n.stepRequirementLabel(step.requirement) {
+                Text(reqText)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(
+                        step.requirement == .required && state != .done
+                            ? Color.accentColor.opacity(0.9)
+                            : Color.secondary.opacity(0.8)
+                    )
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        (step.requirement == .required && state != .done ? Color.accentColor : Color.primary)
+                            .opacity(0.08),
+                        in: Capsule()
+                    )
+            }
+        }
+        .padding(.vertical, 1)
+        .help(tooltipText)
     }
 
     private func artifactChip(_ name: String, ready: Bool) -> some View {

@@ -24,9 +24,23 @@ public struct ScreenGeometry: Sendable {
         width: edgePillSize.width + pillShadowPadding * 2,
         height: edgePillSize.height + pillShadowPadding * 2
     )
-    public static let fallbackTopPillSize = NSSize(width: 248, height: 28)
-    public static let notchEarWidth: CGFloat = 112
+    /// Width of each black wing beside the camera cutout. The center stays the measured hardware notch.
+    public static let defaultNotchEarWidth = CGFloat(NotchEarWidth.defaultPoints)
+    public static let minNotchEarWidth = CGFloat(NotchEarWidth.minimumPoints)
+    public static let maxNotchEarWidth = CGFloat(NotchEarWidth.maximumPoints)
     public static let edgeMargin: CGFloat = 10
+
+    public static func clampNotchEarWidth(_ value: CGFloat) -> CGFloat {
+        CGFloat(NotchEarWidth.clamp(Double(value)))
+    }
+
+    /// Stable per-display identifier used by `HUDScreenPolicy`.
+    public static func screenID(for screen: NSScreen) -> String {
+        if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            return number.stringValue
+        }
+        return screen.localizedName
+    }
 
     /// Returns the screen currently under the mouse cursor, falling back to `NSScreen.main`.
     public static func activeScreen() -> NSScreen? {
@@ -37,6 +51,31 @@ public struct ScreenGeometry: Sendable {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
+    /// Screen the HUD should occupy for the given presentation mode.
+    /// Notch mode follows the pointer so a secondary display can host the same top-center notch.
+    public static func targetScreen(
+        mode: PresentationMode,
+        panelScreen: NSScreen?
+    ) -> NSScreen? {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return nil }
+        let candidates = screens.map { screen in
+            HUDScreenCandidate(
+                id: screenID(for: screen),
+                hasHardwareNotch: notchMetrics(for: screen).hasHardwareNotch
+            )
+        }
+        let targetID = HUDScreenPolicy.targetScreenID(
+            mode: mode,
+            mouseScreenID: activeScreen().map { screenID(for: $0) },
+            panelScreenID: panelScreen.map { screenID(for: $0) },
+            screens: candidates
+        )
+        return screens.first(where: { screenID(for: $0) == targetID })
+            ?? panelScreen
+            ?? screens.first
+    }
+
     /// Inspects macOS 12+ `safeAreaInsets` and `auxiliaryTopLeftArea`/`auxiliaryTopRightArea`
     /// to determine whether the given screen has a real hardware camera notch and its exact dimensions.
     public static func notchMetrics(for screen: NSScreen) -> NotchMetrics {
@@ -45,18 +84,28 @@ public struct ScreenGeometry: Sendable {
            let leftArea = screen.auxiliaryTopLeftArea,
            let rightArea = screen.auxiliaryTopRightArea {
             let computedWidth = max(140, screen.frame.width - leftArea.width - rightArea.width)
+            let cutout = NotchHUDMetrics.cutout(
+                hasHardwareNotch: true,
+                hardwareWidth: Double(computedWidth),
+                hardwareHeight: Double(topInset)
+            )
             return NotchMetrics(
                 hasHardwareNotch: true,
-                notchWidth: computedWidth,
-                notchHeight: topInset,
+                notchWidth: CGFloat(cutout.width),
+                notchHeight: CGFloat(cutout.height),
                 screenFrame: screen.frame,
                 visibleFrame: screen.visibleFrame
             )
         }
+        let cutout = NotchHUDMetrics.cutout(
+            hasHardwareNotch: false,
+            hardwareWidth: 0,
+            hardwareHeight: 0
+        )
         return NotchMetrics(
             hasHardwareNotch: false,
-            notchWidth: 0,
-            notchHeight: fallbackTopPillSize.height,
+            notchWidth: CGFloat(cutout.width),
+            notchHeight: CGFloat(cutout.height),
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame
         )
@@ -107,23 +156,18 @@ public struct ScreenGeometry: Sendable {
         mode: PresentationMode,
         anchor: EdgeAnchor,
         verticalRatio: Double,
+        notchEarWidth: CGFloat = defaultNotchEarWidth,
         on screen: NSScreen
     ) -> NSRect {
         switch mode {
         case .notch:
             let metrics = notchMetrics(for: screen)
-            if metrics.hasHardwareNotch {
-                let totalWidth = metrics.notchWidth + notchEarWidth * 2
-                let height = max(metrics.notchHeight, 32)
-                let x = metrics.screenFrame.midX - totalWidth / 2
-                let y = metrics.screenFrame.maxY - height
-                return NSRect(x: x.rounded(), y: y.rounded(), width: totalWidth.rounded(), height: height.rounded())
-            } else {
-                let size = fallbackTopPillSize
-                let x = metrics.visibleFrame.midX - size.width / 2
-                let y = metrics.visibleFrame.maxY - size.height - 4
-                return NSRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
-            }
+            let ear = clampNotchEarWidth(notchEarWidth)
+            let totalWidth = metrics.notchWidth + ear * 2
+            let height = metrics.notchHeight
+            let x = metrics.screenFrame.midX - totalWidth / 2
+            let y = metrics.screenFrame.maxY - height
+            return NSRect(x: x.rounded(), y: y.rounded(), width: totalWidth.rounded(), height: height.rounded())
 
         case .edgePill:
             let visual = visualEdgePillRect(anchor: anchor, verticalRatio: verticalRatio, on: screen)
@@ -153,9 +197,7 @@ public struct ScreenGeometry: Sendable {
         case .notch:
             let metrics = notchMetrics(for: screen)
             let x = metrics.screenFrame.midX - targetWidth / 2
-            let topY = metrics.hasHardwareNotch
-                ? (metrics.screenFrame.maxY - metrics.notchHeight)
-                : (vf.maxY - 6)
+            let topY = metrics.screenFrame.maxY - metrics.notchHeight
             let rect = NSRect(
                 x: x.rounded(),
                 y: (topY - targetHeight).rounded(),
@@ -166,7 +208,7 @@ public struct ScreenGeometry: Sendable {
                 x: vf.minX + edgeMargin,
                 y: vf.minY + edgeMargin,
                 width: vf.width - edgeMargin * 2,
-                height: (metrics.hasHardwareNotch ? metrics.screenFrame.maxY - vf.minY : vf.height) - edgeMargin
+                height: (metrics.screenFrame.maxY - vf.minY) - edgeMargin
             ))
 
         case .edgePill:

@@ -121,6 +121,12 @@ public enum ProjectScanner: Sendable {
         let sessionsByTask = scanRuntimeSessions(projectPath: normalizedProject)
         let devWorkflow = readDeveloperWorkflow(projectPath: normalizedProject)
         let configWorkflow = readConfigDefaultWorkflow(projectPath: normalizedProject)
+        let defaultResolvedWorkflow = WorkflowParser.resolveWorkflowDefinition(
+            projectPath: normalizedProject,
+            taskWorkflow: nil,
+            developerWorkflow: devWorkflow,
+            configWorkflow: configWorkflow
+        ).definition
 
         var snapshots: [TaskSnapshot] = []
         for entry in entries {
@@ -141,7 +147,8 @@ public enum ProjectScanner: Sendable {
                 projectPath: normalizedProject,
                 sessionsByTask: sessionsByTask,
                 developerWorkflow: devWorkflow,
-                configWorkflow: configWorkflow
+                configWorkflow: configWorkflow,
+                defaultWorkflowDefinition: defaultResolvedWorkflow
             ) {
                 snapshots.append(snapshot)
             }
@@ -168,6 +175,12 @@ public enum ProjectScanner: Sendable {
         let projectName = URL(fileURLWithPath: normalizedProject).lastPathComponent
         let devWorkflow = readDeveloperWorkflow(projectPath: normalizedProject)
         let configWorkflow = readConfigDefaultWorkflow(projectPath: normalizedProject)
+        let defaultResolvedWorkflow = WorkflowParser.resolveWorkflowDefinition(
+            projectPath: normalizedProject,
+            taskWorkflow: nil,
+            developerWorkflow: devWorkflow,
+            configWorkflow: configWorkflow
+        ).definition
 
         var snapshots: [TaskSnapshot] = []
         scanArchiveRecursive(
@@ -177,6 +190,7 @@ public enum ProjectScanner: Sendable {
             projectPath: normalizedProject,
             developerWorkflow: devWorkflow,
             configWorkflow: configWorkflow,
+            defaultWorkflowDefinition: defaultResolvedWorkflow,
             into: &snapshots
         )
 
@@ -260,6 +274,104 @@ public enum ProjectScanner: Sendable {
         return nil
     }
 
+    /// Enriches active task snapshots with durable Git branch commit & cleanliness signals
+    /// without slowing down `discoverProjects` or pure filesystem scans.
+    public static func enrichTasksWithGit(
+        _ tasks: [TaskSnapshot],
+        gitStatus: GitStatusSnapshot?,
+        projectPath: String
+    ) -> [TaskSnapshot] {
+        guard let gitStatus else { return tasks }
+
+        var branchCommitCounts: [String: Int] = [:]
+        for task in tasks where !task.archived && task.record.status.lowercased() == "in_progress" {
+            guard let branch = task.record.branch?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !branch.isEmpty
+            else { continue }
+
+            let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let baseBranch, !baseBranch.isEmpty, baseBranch != branch {
+                let cacheKey = "\(baseBranch)..\(branch)"
+                if branchCommitCounts[cacheKey] == nil {
+                    if let count = SpecAndGitAnalyzer.countCommitsAhead(
+                        projectPath: projectPath,
+                        baseBranch: baseBranch,
+                        branch: branch
+                    ) {
+                        branchCommitCounts[cacheKey] = count
+                    }
+                }
+            }
+        }
+
+        return applyGitSignals(
+            to: tasks,
+            gitStatus: gitStatus,
+            branchCommitCounts: branchCommitCounts
+        )
+    }
+
+    /// Pure, deterministic reducer that combines scanned tasks with `gitStatus` and precomputed
+    /// `base..branch` commit counts to refine `committedOnBranchCount`, `isTaskBranchClean`, and `phase`.
+    public static func applyGitSignals(
+        to tasks: [TaskSnapshot],
+        gitStatus: GitStatusSnapshot?,
+        branchCommitCounts: [String: Int] = [:]
+    ) -> [TaskSnapshot] {
+        guard let gitStatus else { return tasks }
+        let currentBranch = gitStatus.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return tasks.map { task in
+            guard !task.archived else { return task }
+            var updated = task
+
+            let taskBranch = task.record.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isOnTaskBranch: Bool
+            if let taskBranch, !taskBranch.isEmpty {
+                isOnTaskBranch = (currentBranch == taskBranch)
+            } else {
+                isOnTaskBranch = false
+            }
+
+            if isOnTaskBranch {
+                updated.isTaskBranchClean = gitStatus.isClean
+            } else if taskBranch == nil || taskBranch?.isEmpty == true {
+                // Only inspect working tree cleanliness for commit-pinned tasks when branch isn't set
+                if !(task.record.commit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    updated.isTaskBranchClean = gitStatus.isClean
+                }
+            }
+
+            if let taskBranch, !taskBranch.isEmpty {
+                if let baseBranch, !baseBranch.isEmpty, baseBranch != taskBranch {
+                    if let count = branchCommitCounts["\(baseBranch)..\(taskBranch)"] {
+                        updated.committedOnBranchCount = count
+                    }
+                } else if isOnTaskBranch,
+                          let upstream = gitStatus.upstream,
+                          !upstream.hasSuffix("/\(taskBranch)"),
+                          gitStatus.ahead > 0 {
+                    updated.committedOnBranchCount = gitStatus.ahead
+                }
+            }
+
+            let (newPhase, newWarning) = inferWorkflowPhase(
+                status: updated.record.status,
+                archived: updated.archived,
+                artifacts: updated.artifacts,
+                checklist: updated.checklist,
+                recordCommit: updated.record.commit,
+                committedOnBranchCount: updated.committedOnBranchCount,
+                isTaskBranchClean: updated.isTaskBranchClean,
+                workflowWarning: updated.workflowDefinition.warning
+            )
+            updated.phase = newPhase
+            updated.phaseWarning = newWarning
+            return updated
+        }
+    }
+
     // MARK: - Internal / Private Helpers
 
     private static func scanArchiveRecursive(
@@ -269,6 +381,7 @@ public enum ProjectScanner: Sendable {
         projectPath: String,
         developerWorkflow: String?,
         configWorkflow: String?,
+        defaultWorkflowDefinition: WorkflowDefinition,
         into snapshots: inout [TaskSnapshot]
     ) {
         let fm = FileManager.default
@@ -292,7 +405,8 @@ public enum ProjectScanner: Sendable {
                     projectPath: projectPath,
                     sessionsByTask: [:],
                     developerWorkflow: developerWorkflow,
-                    configWorkflow: configWorkflow
+                    configWorkflow: configWorkflow,
+                    defaultWorkflowDefinition: defaultWorkflowDefinition
                 ) {
                     snapshots.append(snapshot)
                 }
@@ -304,6 +418,7 @@ public enum ProjectScanner: Sendable {
                     projectPath: projectPath,
                     developerWorkflow: developerWorkflow,
                     configWorkflow: configWorkflow,
+                    defaultWorkflowDefinition: defaultWorkflowDefinition,
                     into: &snapshots
                 )
             }
@@ -335,7 +450,8 @@ public enum ProjectScanner: Sendable {
         projectPath: String,
         sessionsByTask: [String: [String]],
         developerWorkflow: String?,
-        configWorkflow: String?
+        configWorkflow: String?,
+        defaultWorkflowDefinition: WorkflowDefinition
     ) -> TaskSnapshot? {
         let taskJsonPath = (fullTaskDir as NSString).appendingPathComponent("task.json")
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: taskJsonPath)),
@@ -347,11 +463,23 @@ public enum ProjectScanner: Sendable {
         if record.id.isEmpty { record.id = dirName }
         if record.name.isEmpty { record.name = record.id }
         if record.title.isEmpty { record.title = record.id }
-        record.workflow = resolveWorkflow(
-            taskWorkflow: record.workflow,
-            developerWorkflow: developerWorkflow,
-            configWorkflow: configWorkflow
-        )
+
+        let workflowDef: WorkflowDefinition
+        let workflowWarning: String?
+        if let rawPin = record.workflow?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPin.isEmpty {
+            let resolved = WorkflowParser.resolveWorkflowDefinition(
+                projectPath: projectPath,
+                taskWorkflow: rawPin,
+                developerWorkflow: developerWorkflow,
+                configWorkflow: configWorkflow
+            )
+            workflowDef = resolved.definition
+            workflowWarning = resolved.warning
+        } else {
+            workflowDef = defaultWorkflowDefinition
+            workflowWarning = nil
+        }
+        record.workflow = workflowDef.id
 
         // Read `prd.md` once per task and reuse across artifacts, checklists, excerpt, and cross-task refs.
         let prdPath = (fullTaskDir as NSString).appendingPathComponent("prd.md")
@@ -374,7 +502,11 @@ public enum ProjectScanner: Sendable {
             status: record.status,
             archived: archived,
             artifacts: artifacts,
-            checklist: checklist
+            checklist: checklist,
+            recordCommit: record.commit,
+            committedOnBranchCount: 0,
+            isTaskBranchClean: nil,
+            workflowWarning: workflowWarning
         )
 
         let progress = computeHonestProgress(
@@ -395,6 +527,9 @@ public enum ProjectScanner: Sendable {
             record: record,
             phase: phase,
             phaseWarning: phaseWarning,
+            workflowDefinition: workflowDef,
+            committedOnBranchCount: 0,
+            isTaskBranchClean: nil,
             checklist: checklist,
             progress: progress,
             artifacts: artifacts,
@@ -409,6 +544,10 @@ public enum ProjectScanner: Sendable {
         let hasPrd = prdContent != nil || fm.fileExists(atPath: (taskDir as NSString).appendingPathComponent("prd.md"))
         let hasDesign = fm.fileExists(atPath: (taskDir as NSString).appendingPathComponent("design.md"))
         let hasImplement = fm.fileExists(atPath: (taskDir as NSString).appendingPathComponent("implement.md"))
+        let implJsonlPath = (taskDir as NSString).appendingPathComponent("implement.jsonl")
+        let checkJsonlPath = (taskDir as NSString).appendingPathComponent("check.jsonl")
+        let hasImplContextManifest = fm.fileExists(atPath: implJsonlPath)
+        let hasCheckContextManifest = fm.fileExists(atPath: checkJsonlPath)
 
         var docNames: [String] = []
         var reportCount = 0
@@ -445,8 +584,8 @@ public enum ProjectScanner: Sendable {
             return lhs < rhs
         }
 
-        let implEntries = collectJsonlFileRefs(path: (taskDir as NSString).appendingPathComponent("implement.jsonl"))
-        let checkEntries = collectJsonlFileRefs(path: (taskDir as NSString).appendingPathComponent("check.jsonl"))
+        let implEntries = collectJsonlFileRefs(path: implJsonlPath)
+        let checkEntries = collectJsonlFileRefs(path: checkJsonlPath)
 
         var seenFiles = Set<String>()
         var fileRefs: [String] = []
@@ -460,6 +599,8 @@ public enum ProjectScanner: Sendable {
             hasPrd: hasPrd,
             hasDesign: hasDesign,
             hasImplement: hasImplement,
+            hasImplContextManifest: hasImplContextManifest,
+            hasCheckContextManifest: hasCheckContextManifest,
             researchCount: researchCount,
             implContextCount: implEntries.count,
             checkContextCount: checkEntries.count,
@@ -532,42 +673,57 @@ public enum ProjectScanner: Sendable {
         return refs
     }
 
-    /// Infers the 5-step workflow phase (`explore → plan → implement → check → archive`)
-    /// strictly from durable task status, artifacts, and checklists.
+    /// Infers the canonical Trellis lifecycle phase (`plan → execute → finish → archive`)
+    /// strictly from durable task status, artifacts, checklists, and git commit/cleanliness signals.
     public static func inferWorkflowPhase(
         status: String,
         archived: Bool,
         artifacts: TaskArtifacts,
-        checklist: [ChecklistItem]
+        checklist: [ChecklistItem],
+        recordCommit: String? = nil,
+        committedOnBranchCount: Int = 0,
+        isTaskBranchClean: Bool? = nil,
+        workflowWarning: String? = nil
     ) -> (WorkflowPhase, String?) {
         let normalized = status.lowercased()
-        if archived || normalized == "completed" || normalized == "done" {
+        if archived {
             return (.archive, nil)
         }
-        if normalized == "review" {
-            return (.check, nil)
+        if normalized == "completed" || normalized == "done" {
+            return (.finish, workflowWarning)
         }
         if normalized == "blocked" {
-            return (.implement, "Task is marked blocked")
+            return (.execute, "Task is marked blocked")
         }
         if normalized == "failed" {
-            return (.check, "Task is marked failed")
+            return (.execute, "Task is marked failed")
+        }
+        if normalized == "review" {
+            return (.execute, workflowWarning)
         }
         if normalized == "in_progress" {
-            let implItems = checklist.filter { $0.sourceFile == "implement.md" }
-            let allImplComplete = !implItems.isEmpty && implItems.allSatisfy(\.isCompleted)
-            if artifacts.reportCount > 0 || allImplComplete {
-                return (.check, nil)
+            let hasRecordedCommit = !(recordCommit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let branchCommittedAndClean = committedOnBranchCount > 0 && isTaskBranchClean == true
+            let recordedCommitAndClean = hasRecordedCommit && isTaskBranchClean != false
+            if branchCommittedAndClean || recordedCommitAndClean {
+                return (.finish, workflowWarning)
             }
-            return (.implement, nil)
+            return (.execute, workflowWarning)
         }
+
+        // Planning (Phase 1)
         if !artifacts.hasPrd {
-            return (.explore, nil)
+            return (.plan, workflowWarning)
         }
-        if artifacts.implContextCount == 0 && artifacts.checkContextCount == 0 {
-            return (.plan, "Context manifests (implement.jsonl / check.jsonl) have no real entries")
+        let hasManifests = artifacts.hasImplContextManifest || artifacts.hasCheckContextManifest
+        if hasManifests && (artifacts.implContextCount == 0 || artifacts.checkContextCount == 0) {
+            let manifestWarning = "Context manifests (implement.jsonl / check.jsonl) have no real entries"
+            if let workflowWarning {
+                return (.plan, "\(workflowWarning); \(manifestWarning)")
+            }
+            return (.plan, manifestWarning)
         }
-        return (.plan, nil)
+        return (.plan, workflowWarning)
     }
 
     /// Computes honest progress from real checklists (or legacy status-bearing subtasks).
@@ -634,7 +790,7 @@ public enum ProjectScanner: Sendable {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("workflow=") {
                 let candidate = String(trimmed.dropFirst("workflow=".count)).trimmingCharacters(in: .whitespaces)
-                if isValidWorkflowId(candidate) { return candidate }
+                if WorkflowParser.isValidWorkflowId(candidate) { return candidate }
             }
         }
         return nil
@@ -649,27 +805,23 @@ public enum ProjectScanner: Sendable {
             if trimmed.hasPrefix("default_workflow:") {
                 let raw = String(trimmed.dropFirst("default_workflow:".count))
                     .trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'"))
-                if isValidWorkflowId(raw) { return raw }
+                if WorkflowParser.isValidWorkflowId(raw) { return raw }
             }
         }
         return nil
     }
 
-    private static func resolveWorkflow(
+    static func resolveWorkflow(
         taskWorkflow: String?,
         developerWorkflow: String?,
         configWorkflow: String?
     ) -> String? {
         for candidate in [taskWorkflow, developerWorkflow, configWorkflow] {
-            if let value = candidate?.trimmingCharacters(in: .whitespaces), isValidWorkflowId(value) {
+            if let value = candidate?.trimmingCharacters(in: .whitespaces), WorkflowParser.isValidWorkflowId(value) {
                 return value
             }
         }
         return nil
-    }
-
-    private static func isValidWorkflowId(_ id: String) -> Bool {
-        !id.isEmpty && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
     }
 
     private static func isBootstrapGuidelines(_ dirName: String) -> Bool {

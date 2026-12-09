@@ -2,11 +2,11 @@ import SwiftUI
 import TrellisCore
 
 /// Sleek matte-black notch-hugging ambient HUD surface (Mode 1: True Notch HUD).
-/// On hardware-notch displays, renders subtle left & right ears flanking the camera notch.
-/// On non-notch external monitors, degrades gracefully to a 28px centered top pill.
+/// Hardware screens hug the camera cutout; other displays use the same wings around a simulated top-center notch.
 public struct NotchAmbientView: View {
     public let store: HUDStore
     public let metrics: ScreenGeometry.NotchMetrics
+    public let earWidth: CGFloat
     public let onHoverChanged: (Bool) -> Void
     public let onTap: () -> Void
 
@@ -15,23 +15,19 @@ public struct NotchAmbientView: View {
     public init(
         store: HUDStore,
         metrics: ScreenGeometry.NotchMetrics,
+        earWidth: CGFloat,
         onHoverChanged: @escaping (Bool) -> Void,
         onTap: @escaping () -> Void
     ) {
         self.store = store
         self.metrics = metrics
+        self.earWidth = earWidth
         self.onHoverChanged = onHoverChanged
         self.onTap = onTap
     }
 
     public var body: some View {
-        Group {
-            if metrics.hasHardwareNotch {
-                hardwareNotchLayout
-            } else {
-                fallbackTopPillLayout
-            }
-        }
+        hardwareNotchLayout
         .contentShape(Rectangle())
         .onHover { hovering in
             onHoverChanged(hovering)
@@ -74,7 +70,7 @@ public struct NotchAmbientView: View {
             }
             .padding(.leading, 12)
             .padding(.trailing, 8)
-            .frame(width: ScreenGeometry.notchEarWidth, alignment: .leading)
+            .frame(width: earWidth, alignment: .leading)
 
             // Hardware notch dead-zone spacer
             Color.clear
@@ -104,7 +100,7 @@ public struct NotchAmbientView: View {
             }
             .padding(.leading, 8)
             .padding(.trailing, 12)
-            .frame(width: ScreenGeometry.notchEarWidth, alignment: .trailing)
+            .frame(width: earWidth, alignment: .trailing)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
@@ -113,51 +109,6 @@ public struct NotchAmbientView: View {
         )
         .overlay(
             NotchWingShape(bottomRadius: 12)
-                .strokeBorder(borderColor, lineWidth: 0.75)
-        )
-    }
-
-    // MARK: Non-Notch External Monitor Fallback Top Pill
-
-    private var fallbackTopPillLayout: some View {
-        HStack(spacing: 7) {
-            statusDot
-            Text(store.ambientPhaseLabel)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(phaseTextColor)
-                .lineLimit(1)
-
-            Text("·")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.white.opacity(0.32))
-
-            Text(store.ambientTaskTitle)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.86))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 0)
-
-            if store.attentionCount > 0 {
-                attentionPill
-            } else if store.activeAgentCount > 0 {
-                Text("\(store.activeAgentCount)")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(.white.opacity(0.14)))
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            Capsule()
-                .fill(Color.black.opacity(0.94))
-        )
-        .overlay(
-            Capsule()
                 .strokeBorder(borderColor, lineWidth: 0.75)
         )
     }
