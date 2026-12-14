@@ -104,7 +104,7 @@ public struct HookInstaller: Sendable {
             return configStore.configDir.appendingPathComponent("agents/dsh-trellis-bridge", isDirectory: true)
         case .antigravity:
             if let p = env["TRELLIS_CARD_ANTIGRAVITY_CONFIG"] { return URL(fileURLWithPath: p) }
-            return home.appendingPathComponent(".agents/hooks.json")
+            return home.appendingPathComponent(".gemini/config/hooks.json")
         case .unknown:
             return configStore.configDir.appendingPathComponent("hooks.json")
         }
@@ -182,6 +182,9 @@ public struct HookInstaller: Sendable {
             if agent == .codex && !uninstall {
                 try enableCodexHooksFeature()
             }
+            if agent == .antigravity && ProcessInfo.processInfo.environment["TRELLIS_CARD_ANTIGRAVITY_CONFIG"] == nil {
+                cleanupLegacyAntigravityConfig()
+            }
             return targetPath
         case .unknown:
             throw NSError(domain: "HookInstaller", code: 1, userInfo: [
@@ -214,31 +217,51 @@ public struct HookInstaller: Sendable {
 
         for event in claudeCodexEvents {
             var entries = (hooks[event] as? [Any]) ?? []
-            var attached = false
+            var replacedOwned = false
+            var wildcardGroupIndex: Int?
+
             for idx in entries.indices {
                 if var entryObj = entries[idx] as? [String: Any],
-                   var nested = entryObj["hooks"] as? [Any] {
-                    let alreadyPresent = nested.contains { item in
-                        guard let dict = item as? [String: Any],
-                              let cmd = dict["command"] as? String else { return false }
-                        return isOwnedCommand(cmd)
+                   let nested = entryObj["hooks"] as? [Any] {
+                    let matcher = (entryObj["matcher"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if wildcardGroupIndex == nil && (matcher.isEmpty || matcher == "*") {
+                        wildcardGroupIndex = idx
                     }
-                    if !alreadyPresent {
-                        nested.append(["type": "command", "command": command])
-                        entryObj["hooks"] = nested
-                        entries[idx] = entryObj
+                    var updatedNested: [Any] = []
+                    for item in nested {
+                        if var dict = item as? [String: Any],
+                           let cmd = dict["command"] as? String,
+                           isOwnedCommand(cmd) {
+                            if !replacedOwned {
+                                dict["command"] = command
+                                updatedNested.append(dict)
+                                replacedOwned = true
+                            }
+                            continue
+                        }
+                        updatedNested.append(item)
                     }
-                    attached = true
-                    break
+                    entryObj["hooks"] = updatedNested
+                    entries[idx] = entryObj
+                } else if var dict = entries[idx] as? [String: Any],
+                          let cmd = dict["command"] as? String,
+                          isOwnedCommand(cmd) {
+                    if !replacedOwned {
+                        dict["command"] = command
+                        entries[idx] = dict
+                        replacedOwned = true
+                    }
                 }
             }
-            if !attached {
-                let alreadyDirect = entries.contains { item in
-                    guard let dict = item as? [String: Any],
-                          let cmd = dict["command"] as? String else { return false }
-                    return isOwnedCommand(cmd)
-                }
-                if !alreadyDirect {
+
+            if !replacedOwned {
+                if let targetIdx = wildcardGroupIndex,
+                   var entryObj = entries[targetIdx] as? [String: Any],
+                   var nested = entryObj["hooks"] as? [Any] {
+                    nested.append(["type": "command", "command": command])
+                    entryObj["hooks"] = nested
+                    entries[targetIdx] = entryObj
+                } else {
                     entries.append([
                         "matcher": "*",
                         "hooks": [["type": "command", "command": command]],
@@ -276,12 +299,20 @@ public struct HookInstaller: Sendable {
 
         for event in cursorEvents {
             var entries = (hooks[event] as? [Any]) ?? []
-            let exists = entries.contains { item in
-                guard let dict = item as? [String: Any],
-                      let cmd = dict["command"] as? String else { return false }
-                return isOwnedCommand(cmd)
+            var updatedExisting = false
+            for idx in entries.indices {
+                if var dict = entries[idx] as? [String: Any],
+                   let cmd = dict["command"] as? String,
+                   isOwnedCommand(cmd) {
+                    dict["command"] = command
+                    if event == "preToolUse", dict["matcher"] == nil {
+                        dict["matcher"] = cursorPreToolMatcher
+                    }
+                    entries[idx] = dict
+                    updatedExisting = true
+                }
             }
-            if !exists {
+            if !updatedExisting {
                 var hookEntry: [String: Any] = ["command": command, "timeout": 30]
                 if event == "preToolUse" {
                     hookEntry["matcher"] = cursorPreToolMatcher
@@ -294,7 +325,7 @@ public struct HookInstaller: Sendable {
         return result
     }
 
-    /// Antigravity `.agents/hooks.json` uses top-level named groups:
+    /// Antigravity global `~/.gemini/config/hooks.json` uses top-level named groups:
     /// `{ "trellis-hud": { "enabled": true, "SessionStart": [...], "PreInvocation": [...], "PreToolUse": [...], "PostToolUse": [...], "Stop": [...] } }`.
     public static func mergeAntigravityHooks(
         root: [String: Any],
@@ -312,28 +343,31 @@ public struct HookInstaller: Sendable {
             return result
         }
 
-        let cmdEntry: [String: Any] = [
-            "type": "command",
-            "command": command,
-            "timeout": 10,
-        ]
+        func cmdEntry(for event: String) -> [String: Any] {
+            [
+                "type": "command",
+                "command": "\(command) --event \(event)",
+                "timeout": 10,
+            ]
+        }
+
         result[antigravityHookKey] = [
             "enabled": true,
-            "SessionStart": [cmdEntry],
-            "PreInvocation": [cmdEntry],
+            "SessionStart": [cmdEntry(for: "SessionStart")],
+            "PreInvocation": [cmdEntry(for: "PreInvocation")],
             "PreToolUse": [
                 [
                     "matcher": "*",
-                    "hooks": [cmdEntry],
+                    "hooks": [cmdEntry(for: "PreToolUse")],
                 ],
             ],
             "PostToolUse": [
                 [
                     "matcher": "*",
-                    "hooks": [cmdEntry],
+                    "hooks": [cmdEntry(for: "PostToolUse")],
                 ],
             ],
-            "Stop": [cmdEntry],
+            "Stop": [cmdEntry(for: "Stop")],
         ]
         return result
     }
@@ -382,6 +416,23 @@ public struct HookInstaller: Sendable {
     }
 
     // MARK: - Codex TOML, Standalone Templates & DSH
+
+    /// Removes legacy `~/.agents/hooks.json` `trellis-hud` entries written by earlier versions
+    /// before Antigravity global hooks moved to `~/.gemini/config/hooks.json`.
+    private func cleanupLegacyAntigravityConfig() {
+        let legacyURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agents/hooks.json")
+        guard FileManager.default.fileExists(atPath: legacyURL.path),
+              let (loaded, _) = try? loadJSONObject(at: legacyURL),
+              loaded[Self.antigravityHookKey] != nil || Self.containsOwnedCommand(loaded),
+              let cleaned = try? Self.mergeAntigravityHooks(root: loaded, command: "", uninstall: true) else {
+            return
+        }
+        if cleaned.isEmpty {
+            try? FileManager.default.removeItem(at: legacyURL)
+        } else {
+            try? writeJSONAtomic(cleaned, to: legacyURL)
+        }
+    }
 
     private func enableCodexHooksFeature() throws {
         let env = ProcessInfo.processInfo.environment

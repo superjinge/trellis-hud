@@ -57,8 +57,10 @@ enum TrellisHookCLI {
         let stdinData = readBoundedStdin()
         let input = String(data: stdinData, encoding: .utf8) ?? "{}"
 
+        var resolvedEventName: String? = overrides.event
         do {
             let event = try HookEventParser.parsePayload(input, overrides: overrides)
+            resolvedEventName = resolvedEventName ?? event.eventName
             let store = ConfigStore()
             if !UnixSocketProtocol.sendEvent(event, socketPath: store.socketPath, queueDir: store.inboxDirURL) {
                 fputs("[hook] unable to deliver event\n", stderr)
@@ -67,9 +69,9 @@ enum TrellisHookCLI {
             fputs("[hook] invalid payload: \(error.localizedDescription)\n", stderr)
         }
 
-        // Cursor command hooks expect fail-open JSON `{}` on stdout.
-        if overrides.agent?.lowercased() == "cursor" {
-            print("{}")
+        let effectiveEvent = resolvedEventName ?? HookResponsePolicy.inferEventName(overrides: overrides, rawInput: input)
+        if let response = HookResponsePolicy.stdoutResponse(agent: overrides.agent, eventName: effectiveEvent) {
+            print(response)
         }
         return 0
     }

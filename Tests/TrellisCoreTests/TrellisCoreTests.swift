@@ -937,6 +937,185 @@ public enum TrellisCoreTestRunner {
         try expect(SpecAndGitAnalyzer.isSafeGitRef("bad branch") == false, "Reject spaces")
     }
 
+    public static func testAntigravityHookInstallerPathAndPayloadParsing() throws {
+        let installer = HookInstaller(hookExecutablePath: "/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook")
+        let agyPath = installer.configPath(for: .antigravity).path
+        try expect(
+            agyPath.hasSuffix("/.gemini/config/hooks.json"),
+            "Antigravity global hook config must be ~/.gemini/config/hooks.json, got \(agyPath)"
+        )
+
+        // Antigravity stdout response policy: PreToolUse must emit {"decision":"ask"} (never {} which fails closed)
+        try expect(
+            HookResponsePolicy.stdoutResponse(agent: "antigravity", eventName: "PreToolUse") == #"{"decision":"ask"}"#,
+            "Antigravity PreToolUse must emit decision=ask"
+        )
+        try expect(
+            HookResponsePolicy.stdoutResponse(agent: "antigravity", eventName: "PostToolUse") == "{}",
+            "Antigravity PostToolUse must emit {}"
+        )
+        try expect(
+            HookResponsePolicy.stdoutResponse(agent: "antigravity", eventName: "Stop") == "{}",
+            "Antigravity Stop must emit {}"
+        )
+        try expect(
+            HookResponsePolicy.stdoutResponse(agent: "cursor", eventName: "preToolUse") == "{}",
+            "Cursor hooks must emit {}"
+        )
+        try expect(
+            HookResponsePolicy.stdoutResponse(agent: "claude", eventName: "PreToolUse") == nil,
+            "Claude hooks should emit nothing on stdout"
+        )
+        try expect(
+            HookResponsePolicy.inferEventName(overrides: HookOverrides(agent: "antigravity"), rawInput: #"{"toolCall":{"name":"read_file"}}"#) == "PreToolUse",
+            "Missing hookEventName with toolCall must infer PreToolUse"
+        )
+
+        // Antigravity merged hooks must pass explicit --event flags
+        let agyHooks = try HookInstaller.mergeAntigravityHooks(
+            root: [:],
+            command: "'/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook' hook --agent antigravity",
+            uninstall: false
+        )
+        let agyGroup = agyHooks["trellis-hud"] as? [String: Any]
+        let agyPreToolGroups = agyGroup?["PreToolUse"] as? [[String: Any]]
+        let agyPreToolCmd = ((agyPreToolGroups?.first?["hooks"] as? [[String: Any]])?.first?["command"] as? String) ?? ""
+        try expect(agyPreToolCmd.contains("--event PreToolUse"), "Antigravity PreToolUse command must include --event PreToolUse")
+
+        // Standard hook merge must not attach wildcard hook into a narrow matcher group and must upgrade later groups
+        let narrowPlusLegacy: [String: Any] = [
+            "hooks": [
+                "PreToolUse": [
+                    ["matcher": "Bash", "hooks": [["type": "command", "command": "/usr/local/bin/other-hook"]]],
+                    ["matcher": "*", "hooks": [["type": "command", "command": "\"/Applications/Trellis-Card.app/Contents/MacOS/trellis-card\" hook --agent claude"]]],
+                ],
+            ],
+        ]
+        let upgradedStd = try HookInstaller.mergeStandardHooks(
+            root: narrowPlusLegacy,
+            command: "'/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook' hook --agent claude",
+            uninstall: false
+        )
+        let stdPre = ((upgradedStd["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]]) ?? []
+        try expect(stdPre.count == 2, "Expected 2 matcher groups preserved")
+        let bashHooks = (stdPre[0]["hooks"] as? [[String: Any]]) ?? []
+        let starHooks = (stdPre[1]["hooks"] as? [[String: Any]]) ?? []
+        try expect(bashHooks.count == 1, "Narrow Bash matcher must remain untouched")
+        try expect(starHooks.count == 1 && (starHooks[0]["command"] as? String)?.contains("trellis-card-hook") == true, "Wildcard matcher must upgrade legacy trellis-card command")
+
+        let narrowOnly: [String: Any] = [
+            "hooks": [
+                "PreToolUse": [
+                    ["matcher": "Bash", "hooks": [["type": "command", "command": "/usr/local/bin/other-hook"]]],
+                ],
+            ],
+        ]
+        let appendedStd = try HookInstaller.mergeStandardHooks(
+            root: narrowOnly,
+            command: "'/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook' hook --agent claude",
+            uninstall: false
+        )
+        let appendedPre = ((appendedStd["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]]) ?? []
+        try expect(appendedPre.count == 2, "Should create new '*' matcher group instead of attaching to narrow 'Bash' group")
+        try expect((appendedPre[1]["matcher"] as? String) == "*", "New group must have '*' matcher")
+
+        // Updating legacy cursor hook must replace old trellis-card binary path in place
+        let legacyCursor: [String: Any] = [
+            "version": 1,
+            "hooks": [
+                "preToolUse": [
+                    ["command": "\"/Applications/Trellis-Card.app/Contents/MacOS/trellis-card\" hook --agent cursor", "timeout": 30],
+                ],
+            ],
+        ]
+        let mergedCursor = try HookInstaller.mergeCursorHooks(
+            root: legacyCursor,
+            command: "'/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook' hook --agent cursor",
+            uninstall: false
+        )
+        let preTool = ((mergedCursor["hooks"] as? [String: Any])?["preToolUse"] as? [[String: Any]]) ?? []
+        try expect(preTool.count == 1, "Expected 1 cursor preToolUse entry after upgrade, got \(preTool.count)")
+        try expect(
+            (preTool[0]["command"] as? String)?.contains("trellis-card-hook") == true,
+            "Legacy trellis-card command must be upgraded to trellis-card-hook"
+        )
+
+        // Antigravity PreToolUse payload uses nested toolCall.name/args and workspacePaths
+        let agyPayload = """
+        {
+          "conversationId": "conv-agy-1",
+          "workspacePaths": ["/tmp/demo-agy"],
+          "hookEventName": "PreToolUse",
+          "lastUserInput": "Check why HUD has no live data",
+          "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": {
+              "CommandLine": "git status"
+            }
+          }
+        }
+        """
+        let event = try HookEventParser.parsePayload(agyPayload, overrides: HookOverrides(agent: "antigravity"))
+        try expect(event.sessionId == "conv-agy-1", "Expected conversationId")
+        try expect(event.eventName == "PreToolUse", "Expected PreToolUse")
+        try expect(event.toolName == "run_command", "Expected nested toolCall.name run_command, got \(event.toolName ?? "nil")")
+        try expect(event.toolInput?.command == "git status", "Expected nested CommandLine, got \(event.toolInput?.command ?? "nil")")
+        try expect(event.activity == "git status", "Expected activity git status, got \(event.activity ?? "nil")")
+    }
+
+    public static func testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-mem2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let repoDir = tmp.appendingPathComponent("his_v5", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir.appendingPathComponent(".trellis"), withIntermediateDirectories: true)
+        let repoPath = ConfigStore.normalizePath(repoDir.path)
+
+        let fakeHome = tmp.appendingPathComponent("home", isDirectory: true)
+        let agyDir = fakeHome.appendingPathComponent(".gemini/antigravity/brain/conv-quoted/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: agyDir, withIntermediateDirectories: true)
+
+        let bigSystem = String(repeating: "x", count: 60_000)
+        let agyTranscript = """
+        {"type":"USER_INPUT","created_at":"2026-12-10T02:00:00Z","content":"<USER_REQUEST>排查 HIS 套餐外加项</USER_REQUEST><ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"}
+        {"type":"SYSTEM_MESSAGE","created_at":"2026-12-10T02:00:01Z","content":"\(bigSystem)"}
+        {"type":"PLANNER_RESPONSE","created_at":"2026-12-10T02:00:02Z","content":"开始排查代码","tool_calls":[{"name":"read_file","args":{"Path":"\\"\(repoPath)/src/App.java\\""}}]}
+        """
+        try agyTranscript.write(to: agyDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let piDir = fakeHome.appendingPathComponent(".pi/agent/sessions/--demo--", isDirectory: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+        let piTranscript = """
+        {"type":"session","version":3,"id":"pi-sess-1","timestamp":"2026-12-09T06:00:00Z","cwd":"\(repoPath)"}
+        {"type":"message","id":"m1","message":{"role":"user","content":[{"type":"text","text":"请帮我检查 Pi 会话预览"}]}}
+        {"type":"message","id":"m2","message":{"role":"assistant","content":[{"type":"thinking","thinking":"internal"},{"type":"text","text":"好的，我来检查。"}]}}
+        """
+        try piTranscript.write(to: piDir.appendingPathComponent("2026-12-09_pi-sess-1.jsonl"), atomically: true, encoding: .utf8)
+
+        let sessions = MemoryReader.scanLocalSessions(projectPath: repoPath, limit: 10, homeDirectory: fakeHome.path)
+        try expect(sessions.count == 2, "Expected 2 local sessions (Antigravity + Pi), got \(sessions.count)")
+
+        guard let agy = sessions.first(where: { $0.platform == .antigravity }),
+              let pi = sessions.first(where: { $0.platform == .pi }) else {
+            throw Failure(message: "Missing expected Antigravity or Pi session")
+        }
+        try expect(agy.title == "排查 HIS 套餐外加项", "Expected cleaned Antigravity title, got \(agy.title ?? "nil")")
+        try expect(pi.title == "请帮我检查 Pi 会话预览", "Expected Pi fallback title from first user message, got \(pi.title ?? "nil")")
+        try expect(!pi.excerpts.isEmpty, "Expected Pi initial excerpts to be populated")
+
+        let agyTurns = MemoryReader.loadSessionExcerpts(for: agy)
+        try expect(agyTurns.count == 2, "Expected 2 Antigravity dialogue turns, got \(agyTurns.count)")
+        let piTurns = MemoryReader.loadSessionExcerpts(for: pi)
+        try expect(piTurns.count == 2, "Expected 2 Pi dialogue turns, got \(piTurns.count)")
+        try expect(piTurns[1].snippet == "好的，我来检查。", "Expected Pi assistant text without thinking block")
+
+        // Verify maxTurns preserves the latest turns rather than dropping the tail
+        let latestOne = MemoryReader.loadSessionExcerpts(for: pi, maxTurns: 1)
+        try expect(latestOne.count == 1 && latestOne[0].snippet == "好的，我来检查。", "maxTurns must retain the most recent turn")
+    }
+
     public static func runAll() throws {
         try testTaskRecordDecodesCanonicalAndLegacySubtasks()
         try testAppLanguageConfigTolerantDecode()
@@ -963,6 +1142,8 @@ public enum TrellisCoreTestRunner {
         try testWorkflowParserParsesReviewFirstStepsAndFlowSummary()
         try testWorkflowResolutionFallsBackOnMissingVariantAndWarns()
         try testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps()
+        try testAntigravityHookInstallerPathAndPayloadParsing()
+        try testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript()
     }
 }
 
@@ -1065,5 +1246,13 @@ public enum TrellisCoreTestRunner {
 
 @Test func gitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps() throws {
     try TrellisCoreTestRunner.testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps()
+}
+
+@Test func antigravityHookInstallerPathAndPayloadParsing() throws {
+    try TrellisCoreTestRunner.testAntigravityHookInstallerPathAndPayloadParsing()
+}
+
+@Test func memoryReaderExtractsQuotedAntigravityCwdAndPiTranscript() throws {
+    try TrellisCoreTestRunner.testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript()
 }
 #endif

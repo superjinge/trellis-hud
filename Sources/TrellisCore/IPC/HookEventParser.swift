@@ -22,6 +22,56 @@ public struct HookOverrides: Sendable, Equatable {
     }
 }
 
+/// Pure stdout response policy for command hooks across supported agents.
+public enum HookResponsePolicy: Sendable {
+    /// Returns the required stdout JSON payload for a hook invocation, or `nil` when stdout should stay empty.
+    ///
+    /// - Antigravity 1.4.1+ / 2.0 treats `{}` on `PreToolUse` as a fail-closed deny with an empty reason.
+    ///   Emitting `{"decision":"ask"}` preserves the host's normal approval/sandbox policy without weakening it.
+    /// - Other Antigravity lifecycle events (`SessionStart`, `PreInvocation`, `PostInvocation`, `PostToolUse`, `Stop`)
+    ///   and Cursor command hooks expect fail-open `{}`.
+    public static func stdoutResponse(agent: String?, eventName: String?) -> String? {
+        guard let lowerAgent = agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lowerAgent.isEmpty else {
+            return nil
+        }
+        switch lowerAgent {
+        case "cursor":
+            return "{}"
+        case "antigravity":
+            let lowerEvent = eventName?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            if lowerEvent == "pretooluse" || lowerEvent == "pre_tool_use" {
+                return #"{"decision":"ask"}"#
+            }
+            return "{}"
+        default:
+            return nil
+        }
+    }
+
+    /// Best-effort event name extraction used even when full payload parsing fails.
+    public static func inferEventName(overrides: HookOverrides, rawInput: String) -> String? {
+        if let explicit = overrides.event?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        guard let data = rawInput.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        for key in ["hookEventName", "hook_event_name", "event_name", "event"] {
+            if let value = obj[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return value
+            }
+        }
+        if obj["toolCall"] != nil || obj["tool_call"] != nil {
+            return "PreToolUse"
+        }
+        return nil
+    }
+}
+
 /// Parses stdin JSON payloads from Claude Code, Codex, Cursor, Pi, OpenCode, DSH, and Antigravity hooks.
 public enum HookEventParser {
     private static let nativeToolToAction: [String: TrellisAction] = [
@@ -124,7 +174,7 @@ public enum HookEventParser {
         let command = commandFromPayload(json)
         let inputText = toolInputText(json)
         let toolInput = toolActivityInput(json)
-        let toolName = stringValue(json, keys: ["tool_name", "toolName", "tool"])
+        let toolName = toolNameFromPayload(json)
         let skill = stringValue(json, keys: ["skill", "skill_name", "skillName"]) ?? ""
 
         let rawProject = overrides.project
@@ -167,7 +217,7 @@ public enum HookEventParser {
         } else if !inputText.isEmpty {
             activity = inputText
         } else {
-            activity = nonEmptyString(json, keys: ["prompt", "message", "input"]) ?? toolName
+            activity = nonEmptyString(json, keys: ["prompt", "lastUserInput", "last_user_input", "message", "input"]) ?? toolName
         }
 
         let action = classifyTool(toolName: toolName ?? "", command: command, skill: skill)
@@ -231,17 +281,39 @@ public enum HookEventParser {
     }
 
     private static func workspaceRoot(_ dict: [String: Any]) -> String? {
-        guard let roots = dict["workspace_roots"] as? [Any] else { return nil }
-        for item in roots {
-            if let s = item as? String, !s.isEmpty {
-                return s
+        for key in ["workspace_roots", "workspacePaths", "workspace_paths"] {
+            guard let roots = dict[key] as? [Any] else { continue }
+            for item in roots {
+                if let s = item as? String, !s.isEmpty {
+                    return s
+                }
             }
         }
         return nil
     }
 
+    private static func toolCallObject(_ dict: [String: Any]) -> [String: Any]? {
+        (dict["toolCall"] as? [String: Any]) ?? (dict["tool_call"] as? [String: Any])
+    }
+
+    private static func toolNameFromPayload(_ dict: [String: Any]) -> String? {
+        if let direct = nonEmptyString(dict, keys: ["tool_name", "toolName", "tool"]) {
+            return direct
+        }
+        if let call = toolCallObject(dict) {
+            return nonEmptyString(call, keys: ["name", "tool_name", "toolName"])
+        }
+        return nil
+    }
+
     private static func toolInputObject(_ dict: [String: Any]) -> Any? {
-        dict["tool_input"] ?? dict["toolInput"]
+        if let direct = dict["tool_input"] ?? dict["toolInput"] {
+            return direct
+        }
+        if let call = toolCallObject(dict) {
+            return call["args"] ?? call["input"] ?? call["arguments"]
+        }
+        return nil
     }
 
     private static func toolActivityInput(_ dict: [String: Any]) -> ToolActivityInput? {

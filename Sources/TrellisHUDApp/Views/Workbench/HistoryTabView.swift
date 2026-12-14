@@ -224,17 +224,27 @@ struct HistoryTabView: View {
     }
 
     private var filteredMemory: [MemorySessionItem] {
-        store.memorySessions.filter { item in
+        let q = normalizedQuery
+        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        let matchesBackendQuery = (q == store.completedMemoryQuery)
+        return store.memorySessions.filter { item in
             if let pf = platformFilter, item.platform != pf {
                 return false
             }
-            let q = normalizedQuery
-            guard !q.isEmpty else { return true }
-            return (item.title?.lowercased().contains(q) ?? false)
-                || item.id.lowercased().contains(q)
-                || (item.cwd?.lowercased().contains(q) ?? false)
-                || item.excerpts.contains(where: { $0.snippet.lowercased().contains(q) })
+            guard !tokens.isEmpty else { return true }
+            if matchesBackendQuery && item.matchCount > 0 { return true }
+            let haystack = [
+                item.title ?? "",
+                item.id,
+                item.cwd ?? "",
+                item.excerpts.map(\.snippet).joined(separator: "\n"),
+            ].joined(separator: "\n").lowercased()
+            return tokens.allSatisfy { haystack.contains($0) }
         }
+    }
+
+    private func memoryKey(for session: MemorySessionItem) -> String {
+        "\(session.platform.rawValue)::\(session.id)"
     }
 
     private func countFor(_ filter: SourceFilter) -> Int {
@@ -414,9 +424,10 @@ struct HistoryTabView: View {
     }
 
     private func memoryRow(_ session: MemorySessionItem, l10n: L10n) -> some View {
-        let isSelected = selection == .memory(session.id)
+        let key = memoryKey(for: session)
+        let isSelected = selection == .memory(key)
         return Button {
-            selection = .memory(session.id)
+            selection = .memory(key)
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
@@ -484,9 +495,15 @@ struct HistoryTabView: View {
             } else {
                 emptyPreview(l10n: l10n)
             }
-        case .memory(let id):
-            if let session = filteredMemory.first(where: { $0.id == id }) {
-                memoryPreview(session, l10n: l10n)
+        case .memory(let key):
+            if let session = filteredMemory.first(where: { memoryKey(for: $0) == key }) {
+                MemorySessionPreviewPane(
+                    store: store,
+                    session: session,
+                    hasSearchQuery: !normalizedQuery.isEmpty,
+                    isSidebarCollapsed: $isSidebarCollapsed
+                )
+                .id(key)
             } else {
                 emptyPreview(l10n: l10n)
             }
@@ -496,23 +513,7 @@ struct HistoryTabView: View {
     }
 
     private func sidebarToggleButton(l10n: L10n) -> some View {
-        Button {
-            isSidebarCollapsed.toggle()
-        } label: {
-            Image(systemName: "sidebar.left")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(isSidebarCollapsed ? Color.accentColor : Color.secondary)
-                .frame(width: 24, height: 22)
-        }
-        .buttonStyle(InteractiveSurfaceButtonStyle(
-            isSelected: isSidebarCollapsed,
-            cornerRadius: 5,
-            baseFill: Color.primary.opacity(0.05),
-            selectedFill: Color.accentColor.opacity(0.16)
-        ))
-        .help(isSidebarCollapsed
-            ? l10n.t("Show history sidebar", "展开左侧历史列表")
-            : l10n.t("Hide history sidebar for full-width reading", "收起左侧列表以全宽阅读"))
+        HistorySidebarToggleButton(isSidebarCollapsed: $isSidebarCollapsed, l10n: l10n)
     }
 
     private func emptyPreview(l10n: L10n) -> some View {
@@ -590,93 +591,6 @@ struct HistoryTabView: View {
         }
     }
 
-    private func memoryPreview(_ session: MemorySessionItem, l10n: L10n) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                sidebarToggleButton(l10n: l10n)
-                StatusPill(text: HUDVisuals.displayName(for: session.platform, l10n: l10n), color: .purple)
-                Text(session.title?.isEmpty == false ? session.title! : session.id)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 4)
-                if !session.filePath.isEmpty {
-                    Button {
-                        store.openInEditor(path: session.filePath)
-                    } label: {
-                        Label(l10n.t("Open", "打开"), systemImage: "doc.text")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
-
-            Divider().opacity(0.5)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
-                        Text(session.id)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if let cwd = session.cwd, !cwd.isEmpty {
-                            StatusPill(text: HUDVisuals.abbreviateHome(cwd), color: .secondary, systemImage: "folder")
-                        }
-                        if let updated = session.updatedAt ?? session.createdAt {
-                            StatusPill(text: HUDVisuals.shortDate(updated), color: .secondary)
-                        }
-                    }
-
-                    Divider().opacity(0.4)
-
-                    if session.excerpts.isEmpty {
-                        Text(l10n.t(
-                            "No excerpts returned for this session. Type a query above to search session content via trellis mem.",
-                            "该会话暂无摘要片段。在上方输入关键词即可通过 trellis mem 检索会话内容。"
-                        ))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(session.excerpts.enumerated()), id: \.offset) { _, excerpt in
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(excerpt.role.uppercased())
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(excerpt.role.lowercased() == "user" ? Color.blue : Color.secondary)
-                                MarkdownRendererView(
-                                    markdown: excerpt.snippet,
-                                    isChinese: l10n.isChinese,
-                                    onOpenURL: { url in
-                                        store.handleMarkdownLink(
-                                            url,
-                                            baseFilePath: session.filePath.isEmpty ? nil : session.filePath,
-                                            currentTask: nil,
-                                            onSelectTaskDoc: nil
-                                        )
-                                    }
-                                )
-                                .equatable()
-                            }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
-                            )
-                        }
-                    }
-                }
-                .padding(14)
-            }
-        }
-    }
-
     // MARK: - Helpers
 
     private func archiveMonth(for task: TaskSnapshot, l10n: L10n) -> String {
@@ -696,7 +610,7 @@ struct HistoryTabView: View {
             return
         case .journal(let id) where filteredJournals.contains(where: { $0.id == id }):
             return
-        case .memory(let id) where filteredMemory.contains(where: { $0.id == id }):
+        case .memory(let key) where filteredMemory.contains(where: { memoryKey(for: $0) == key }):
             return
         default:
             break
@@ -707,7 +621,7 @@ struct HistoryTabView: View {
         } else if (sourceFilter == .all || sourceFilter == .journals), let first = filteredJournals.first {
             selection = .journal(first.id)
         } else if (sourceFilter == .all || sourceFilter == .mem), let first = filteredMemory.first {
-            selection = .memory(first.id)
+            selection = .memory(memoryKey(for: first))
         } else {
             selection = nil
         }
@@ -749,23 +663,7 @@ private struct ArchivedTaskPreviewPane: View {
         VStack(alignment: .leading, spacing: 0) {
             // Single compact sticky bar: Sidebar toggle + Doc pills + Open / Finder
             HStack(spacing: 6) {
-                Button {
-                    isSidebarCollapsed.toggle()
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(isSidebarCollapsed ? Color.accentColor : Color.secondary)
-                        .frame(width: 24, height: 22)
-                }
-                .buttonStyle(InteractiveSurfaceButtonStyle(
-                    isSelected: isSidebarCollapsed,
-                    cornerRadius: 5,
-                    baseFill: Color.primary.opacity(0.05),
-                    selectedFill: Color.accentColor.opacity(0.16)
-                ))
-                .help(isSidebarCollapsed
-                    ? l10n.t("Show history sidebar", "展开左侧历史列表")
-                    : l10n.t("Hide history sidebar for full-width reading", "收起左侧列表以全宽阅读"))
+                HistorySidebarToggleButton(isSidebarCollapsed: $isSidebarCollapsed, l10n: l10n)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
@@ -1006,6 +904,193 @@ private struct ArchivedTaskPreviewPane: View {
             ))
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Shared History Sidebar Toggle Button
+
+private struct HistorySidebarToggleButton: View {
+    @Binding var isSidebarCollapsed: Bool
+    let l10n: L10n
+
+    var body: some View {
+        Button {
+            isSidebarCollapsed.toggle()
+        } label: {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(isSidebarCollapsed ? Color.accentColor : Color.secondary)
+                .frame(width: 24, height: 22)
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(
+            isSelected: isSidebarCollapsed,
+            cornerRadius: 5,
+            baseFill: Color.primary.opacity(0.05),
+            selectedFill: Color.accentColor.opacity(0.16)
+        ))
+        .help(isSidebarCollapsed
+            ? l10n.t("Show history sidebar", "展开左侧历史列表")
+            : l10n.t("Hide history sidebar for full-width reading", "收起左侧列表以全宽阅读"))
+    }
+}
+
+// MARK: - Memory Session On-Demand Transcript Preview Pane
+
+private struct MemorySessionPreviewPane: View {
+    let store: HUDStore
+    let session: MemorySessionItem
+    let hasSearchQuery: Bool
+    @Binding var isSidebarCollapsed: Bool
+
+    @State private var transcriptTurns: [MemoryExcerpt] = []
+    @State private var isLoading: Bool = false
+    @State private var showMatchesOnly: Bool = false
+
+    private var displayedExcerpts: [MemoryExcerpt] {
+        if hasSearchQuery && showMatchesOnly && !session.excerpts.isEmpty {
+            return session.excerpts
+        }
+        return transcriptTurns.isEmpty ? session.excerpts : transcriptTurns
+    }
+
+    var body: some View {
+        let l10n = store.l10n
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                HistorySidebarToggleButton(isSidebarCollapsed: $isSidebarCollapsed, l10n: l10n)
+
+                StatusPill(text: HUDVisuals.displayName(for: session.platform, l10n: l10n), color: .purple)
+                Text(session.title?.isEmpty == false ? session.title! : session.id)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+
+                if hasSearchQuery && !session.excerpts.isEmpty && !transcriptTurns.isEmpty {
+                    Button {
+                        showMatchesOnly.toggle()
+                    } label: {
+                        Text(showMatchesOnly
+                            ? l10n.t("Full Dialogue", "完整对话")
+                            : l10n.t("Matches (\(session.excerpts.count))", "命中片段 (\(session.excerpts.count))"))
+                            .font(.system(size: 10.5))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if !session.filePath.isEmpty {
+                    Button {
+                        store.openInEditor(path: session.filePath)
+                    } label: {
+                        Label(l10n.t("Open", "打开"), systemImage: "doc.text")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+
+            Divider().opacity(0.5)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Text(session.id)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let cwd = session.cwd, !cwd.isEmpty {
+                            StatusPill(text: HUDVisuals.abbreviateHome(cwd), color: .secondary, systemImage: "folder")
+                        }
+                        if let updated = session.updatedAt ?? session.createdAt {
+                            StatusPill(text: HUDVisuals.shortDate(updated), color: .secondary)
+                        }
+                        if !transcriptTurns.isEmpty {
+                            StatusPill(
+                                text: l10n.t("\(transcriptTurns.count) turns", "\(transcriptTurns.count) 轮对话"),
+                                color: .blue
+                            )
+                        }
+                    }
+
+                    Divider().opacity(0.4)
+
+                    if isLoading && displayedExcerpts.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(l10n.t("Loading session dialogue…", "正在加载会话对话…"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 12)
+                    } else if displayedExcerpts.isEmpty {
+                        Text(l10n.t(
+                            "No dialogue messages found in this session file.",
+                            "该会话文件中暂无可展示的对话消息。"
+                        ))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(displayedExcerpts.enumerated()), id: \.offset) { idx, excerpt in
+                            let roleLower = excerpt.role.lowercased()
+                            let roleLabel: String = switch roleLower {
+                            case "user": l10n.t("USER", "用户")
+                            case "assistant": l10n.t("ASSISTANT", "助手")
+                            case "match": l10n.t("MATCH", "命中")
+                            default: excerpt.role.uppercased()
+                            }
+                            let roleColor: Color = switch roleLower {
+                            case "user": .blue
+                            case "match": .orange
+                            default: .secondary
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(roleLabel)
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(roleColor)
+                                MarkdownRendererView(
+                                    markdown: excerpt.snippet,
+                                    isChinese: l10n.isChinese,
+                                    onOpenURL: { url in
+                                        store.handleMarkdownLink(
+                                            url,
+                                            baseFilePath: session.filePath.isEmpty ? nil : session.filePath,
+                                            currentTask: nil,
+                                            onSelectTaskDoc: nil
+                                        )
+                                    }
+                                )
+                                .equatable()
+                            }
+                            .id("\(showMatchesOnly)-\(idx)")
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+                            )
+                        }
+                    }
+                }
+                .padding(14)
+            }
+        }
+        .task(id: "\(session.id)|\(session.filePath)|\(hasSearchQuery)") {
+            showMatchesOnly = hasSearchQuery && !session.excerpts.isEmpty
+            isLoading = true
+            let turns = await store.loadMemorySession(for: session)
+            guard !Task.isCancelled else { return }
+            transcriptTurns = turns
+            isLoading = false
         }
     }
 }

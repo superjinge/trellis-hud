@@ -85,6 +85,7 @@ public struct HUDDataProvider: Sendable {
     public var scanChannels: @Sendable () -> [ChannelInfo]
     public var scanJournals: @Sendable (String) -> [WorkspaceJournal]
     public var searchMemory: @Sendable (String, String?) -> [MemorySessionItem]
+    public var loadMemorySession: @Sendable (MemorySessionItem) -> [MemoryExcerpt]
     public var runTaskAction: @Sendable (ActionKind, String, String) async -> ActionResult
     public var getHookStatuses: @Sendable () -> [AgentHookStatusInfo]
     public var configureHook: @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo
@@ -100,6 +101,9 @@ public struct HUDDataProvider: Sendable {
         scanChannels: @escaping @Sendable () -> [ChannelInfo],
         scanJournals: @escaping @Sendable (String) -> [WorkspaceJournal],
         searchMemory: @escaping @Sendable (String, String?) -> [MemorySessionItem],
+        loadMemorySession: @escaping @Sendable (MemorySessionItem) -> [MemoryExcerpt] = {
+            MemoryReader.loadSessionExcerpts(for: $0)
+        },
         runTaskAction: @escaping @Sendable (ActionKind, String, String) async -> ActionResult,
         getHookStatuses: @escaping @Sendable () -> [AgentHookStatusInfo],
         configureHook: @escaping @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo
@@ -114,6 +118,7 @@ public struct HUDDataProvider: Sendable {
         self.scanChannels = scanChannels
         self.scanJournals = scanJournals
         self.searchMemory = searchMemory
+        self.loadMemorySession = loadMemorySession
         self.runTaskAction = runTaskAction
         self.getHookStatuses = getHookStatuses
         self.configureHook = configureHook
@@ -172,6 +177,9 @@ public struct HUDDataProvider: Sendable {
             },
             searchMemory: { query, projectPath in
                 MemoryReader.searchMemory(query: query, projectPath: projectPath, limit: 35)
+            },
+            loadMemorySession: { session in
+                MemoryReader.loadSessionExcerpts(for: session, maxTurns: 60, maxCharsPerTurn: 2000)
             },
             runTaskAction: { action, projectPath, taskDir in
                 switch action {
@@ -279,6 +287,7 @@ public final class HUDStore {
     public var journals: [WorkspaceJournal] = []
     public var memorySessions: [MemorySessionItem] = []
     public var historyQuery: String = ""
+    public var completedMemoryQuery: String = ""
     public var isLoadingHistory: Bool = false
 
     // MARK: Live Runtime & Channels (Tab 2: Live + Ambient)
@@ -783,6 +792,7 @@ public final class HUDStore {
                 if self.archivedTasks != archived { self.archivedTasks = archived }
                 if self.journals != journals { self.journals = journals }
                 if self.memorySessions != memory { self.memorySessions = memory }
+                self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 self.historyLoadedForProject = targetProject
                 self.historyDirty = false
             } else {
@@ -842,6 +852,7 @@ public final class HUDStore {
                 if self.archivedTasks != archived { self.archivedTasks = archived }
                 if self.journals != journals { self.journals = journals }
                 if self.memorySessions != memory { self.memorySessions = memory }
+                self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 self.historyLoadedForProject = targetProject
                 self.historyDirty = false
             } else {
@@ -883,6 +894,7 @@ public final class HUDStore {
             if self.archivedTasks != result.0 { self.archivedTasks = result.0 }
             if self.journals != result.1 { self.journals = result.1 }
             if self.memorySessions != result.2 { self.memorySessions = result.2 }
+            self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             self.historyLoadedForProject = targetProject
             self.historyDirty = false
             self.isLoadingHistory = false
@@ -949,6 +961,14 @@ public final class HUDStore {
         return content ?? ""
     }
 
+    /// Loads structured conversation turns for a selected memory session on demand.
+    public func loadMemorySession(for session: MemorySessionItem) async -> [MemoryExcerpt] {
+        let currentProvider = provider
+        return await Task.detached(priority: .userInitiated) {
+            currentProvider.loadMemorySession(session)
+        }.value
+    }
+
     public func reloadCurrentDocument() {
         guard let docPath = selectedDocPath else { return }
         loadDocument(docPath, silentIfSamePath: false)
@@ -996,6 +1016,7 @@ public final class HUDStore {
             if self.memorySessions != results {
                 self.memorySessions = results
             }
+            self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
     }
 

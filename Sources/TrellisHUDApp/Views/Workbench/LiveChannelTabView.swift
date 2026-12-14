@@ -56,8 +56,8 @@ struct LiveChannelTabView: View {
                         systemImage: "waveform.path.ecg",
                         title: l10n.t("No Active Agent Sessions", "暂无活跃 Agent 会话"),
                         subtitle: l10n.t(
-                            "Install agent hooks in Settings to monitor Claude Code, Codex, Cursor, Pi, OpenCode, and DeepSeek Harness live.",
-                            "在设置中一键安装 Agent Hook，即可实时监控 Claude Code、Codex、Cursor、Pi、OpenCode 与 DeepSeek Harness。"
+                            "Install agent hooks in Settings to monitor Claude Code, Codex, Cursor, Pi, OpenCode, DeepSeek Harness, and Antigravity live.",
+                            "在设置中一键安装 Agent Hook，即可实时监控 Claude Code、Codex、Cursor、Pi、OpenCode、DeepSeek Harness 与 Antigravity。"
                         )
                     )
                     Button(l10n.t("Configure Agent Hooks…", "配置 Agent Hook…")) {

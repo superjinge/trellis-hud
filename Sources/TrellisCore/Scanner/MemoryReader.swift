@@ -4,8 +4,9 @@ import os
 /// Reads `.trellis/workspace/<developer>/journal-*.md` files and queries cross-platform
 /// local AI session memory (`trellis mem` CLI + cached direct local readers for Antigravity, Claude, Codex, Pi).
 public enum MemoryReader: Sendable {
-    private static let maxEnumeratedFilesPerPlatform = 400
+    private static let maxEnumeratedFilesPerPlatform = 2000
     private static let maxHeaderCacheEntries = 500
+    private static let maxTranscriptPreviewBytes = 2 * 1024 * 1024
 
     private struct CachedSessionHeader: Sendable {
         let mtime: Date
@@ -191,6 +192,38 @@ public enum MemoryReader: Sendable {
         return decodeTrellisMemJSON(parsed)
     }
 
+    /// Loads structured conversation turns (`user` / `assistant`) directly from a local session file
+    /// so the History preview pane can display real dialogue even when no search query is active.
+    /// For large transcripts (> 2 MiB), reads the bounded tail and keeps the most recent `maxTurns` turns.
+    public static func loadSessionExcerpts(
+        for session: MemorySessionItem,
+        maxTurns: Int = 60,
+        maxCharsPerTurn: Int = 2000
+    ) -> [MemoryExcerpt] {
+        guard !session.filePath.isEmpty,
+              let content = readTailText(path: session.filePath, maxBytes: maxTranscriptPreviewBytes),
+              !content.isEmpty
+        else {
+            return session.excerpts
+        }
+
+        let turns: [MemoryExcerpt]
+        switch session.platform {
+        case .antigravity:
+            turns = extractAntigravityDialogue(from: content, maxTurns: maxTurns, maxCharsPerTurn: maxCharsPerTurn)
+        case .pi:
+            turns = extractPiDialogue(from: content, maxTurns: maxTurns, maxCharsPerTurn: maxCharsPerTurn)
+        case .claude:
+            turns = extractClaudeDialogue(from: content, maxTurns: maxTurns, maxCharsPerTurn: maxCharsPerTurn)
+        case .codex:
+            turns = extractCodexDialogue(from: content, maxTurns: maxTurns, maxCharsPerTurn: maxCharsPerTurn)
+        default:
+            turns = []
+        }
+
+        return turns.isEmpty ? session.excerpts : turns
+    }
+
     // MARK: - Header Cache
 
     private static func cachedHeader(path: String, mtime: Date) -> MemorySessionItem? {
@@ -252,63 +285,22 @@ public enum MemoryReader: Sendable {
 
         candidates.sort { $0.mtime > $1.mtime }
         var items: [MemorySessionItem] = []
+        var repoRootCache: [String: String?] = [:]
 
-        for cand in candidates.prefix(max(limit * 3, 60)) {
+        for cand in candidates.prefix(max(limit * 4, 80)) {
             let item: MemorySessionItem
             if let hit = cachedHeader(path: cand.path, mtime: cand.mtime) {
                 item = hit
             } else {
-                guard let head = readPrefixText(path: cand.path, maxBytes: 48 * 1024) else { continue }
-                var createdAt: Date?
-                var inferredCwd: String?
-                var title: String?
-                var excerpts: [MemoryExcerpt] = []
-
-                for line in head.components(separatedBy: .newlines) where !line.isEmpty {
-                    guard let data = line.data(using: .utf8),
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    else { continue }
-
-                    if createdAt == nil, let ts = obj["created_at"] as? String {
-                        createdAt = ISO8601FastParser.parse(ts)
-                    }
-                    if inferredCwd == nil {
-                        inferredCwd = (obj["cwd"] as? String)
-                            ?? (obj["workspace_path"] as? String)
-                            ?? (obj["workspacePaths"] as? [String])?.first
-                            ?? inferCwdFromAntigravityToolCalls(obj["tool_calls"])
-                    }
-                    if let type = obj["type"] as? String, let content = obj["content"] as? String {
-                        if type == "USER_INPUT" {
-                            let cleaned = extractUserRequestText(content)
-                            if !cleaned.isEmpty {
-                                if title == nil { title = firstLineSummary(cleaned) }
-                                if excerpts.count < 2 {
-                                    excerpts.append(MemoryExcerpt(role: "user", snippet: String(cleaned.prefix(200))))
-                                }
-                            }
-                        } else if type == "PLANNER_RESPONSE", excerpts.count < 2 {
-                            let cleaned = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !cleaned.isEmpty {
-                                excerpts.append(MemoryExcerpt(role: "assistant", snippet: String(cleaned.prefix(200))))
-                            }
-                        }
-                    }
-                    if createdAt != nil && inferredCwd != nil && title != nil && excerpts.count >= 2 {
-                        break
-                    }
-                }
-
-                item = MemorySessionItem(
+                guard let parsed = parseAntigravitySessionHeader(
                     id: cand.id,
-                    platform: .antigravity,
-                    title: title,
-                    cwd: inferredCwd,
-                    createdAt: createdAt ?? cand.mtime,
-                    updatedAt: cand.mtime,
-                    filePath: cand.path,
-                    excerpts: excerpts
-                )
+                    path: cand.path,
+                    mtime: cand.mtime,
+                    repoRootCache: &repoRootCache
+                ) else {
+                    continue
+                }
+                item = parsed
                 storeHeader(path: cand.path, mtime: cand.mtime, item: item)
             }
 
@@ -387,14 +379,13 @@ public enum MemoryReader: Sendable {
                     }
 
                     if (obj["type"] as? String) == "user",
-                       let msg = obj["message"] as? [String: Any],
-                       let text = msg["content"] as? String
+                       let msg = obj["message"] as? [String: Any]
                     {
-                        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleaned = extractTextContent(msg["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
                         if !cleaned.isEmpty {
                             if title == nil { title = firstLineSummary(cleaned) }
                             if excerpts.isEmpty {
-                                excerpts.append(MemoryExcerpt(role: "user", snippet: String(cleaned.prefix(200))))
+                                excerpts.append(MemoryExcerpt(role: "user", snippet: String(cleaned.prefix(220))))
                             }
                         }
                     }
@@ -537,12 +528,12 @@ public enum MemoryReader: Sendable {
         files.sort { $0.mtime > $1.mtime }
         var items: [MemorySessionItem] = []
 
-        for entry in files.prefix(max(limit * 2, 40)) {
+        for entry in files.prefix(max(limit * 3, 60)) {
             let item: MemorySessionItem
             if let hit = cachedHeader(path: entry.path, mtime: entry.mtime) {
                 item = hit
             } else {
-                guard let head = readPrefixText(path: entry.path, maxBytes: 24 * 1024) else { continue }
+                guard let head = readPrefixText(path: entry.path, maxBytes: 128 * 1024) else { continue }
                 let lines = head.components(separatedBy: .newlines).filter { !$0.isEmpty }
                 guard let firstLine = lines.first,
                       let firstData = firstLine.data(using: .utf8),
@@ -554,24 +545,43 @@ public enum MemoryReader: Sendable {
                 let cwd = header["cwd"] as? String
                 let createdAt = (header["timestamp"] as? String).flatMap(ISO8601FastParser.parse) ?? entry.mtime
 
-                var title: String?
+                var explicitTitle: String?
+                var fallbackTitle: String?
+                var excerpts: [MemoryExcerpt] = []
+
                 for line in lines.dropFirst() {
                     guard let data = line.data(using: .utf8),
                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          (obj["type"] as? String) == "session_info",
-                          let name = obj["name"] as? String, !name.isEmpty
+                          let entryType = obj["type"] as? String
                     else { continue }
-                    title = name
+
+                    if entryType == "session_info",
+                       let name = obj["name"] as? String, !name.isEmpty {
+                        explicitTitle = name
+                    } else if entryType == "message",
+                              let msg = obj["message"] as? [String: Any],
+                              let role = msg["role"] as? String,
+                              (role == "user" || role == "assistant") {
+                        let text = extractTextContent(msg["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !text.isEmpty else { continue }
+                        if role == "user", fallbackTitle == nil {
+                            fallbackTitle = firstLineSummary(text)
+                        }
+                        if excerpts.count < 2 {
+                            excerpts.append(MemoryExcerpt(role: role, snippet: String(text.prefix(220))))
+                        }
+                    }
                 }
 
                 item = MemorySessionItem(
                     id: id,
                     platform: .pi,
-                    title: title,
+                    title: explicitTitle ?? fallbackTitle,
                     cwd: cwd,
                     createdAt: createdAt,
                     updatedAt: entry.mtime,
-                    filePath: entry.path
+                    filePath: entry.path,
+                    excerpts: excerpts
                 )
                 storeHeader(path: entry.path, mtime: entry.mtime, item: item)
             }
@@ -625,7 +635,39 @@ public enum MemoryReader: Sendable {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
         let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
-        return String(decoding: data, as: UTF8.self)
+        var text = String(decoding: data, as: UTF8.self)
+        // If we hit the byte cap, drop the potentially torn trailing line/UTF-8 sequence.
+        if data.count >= maxBytes, let lastNewline = text.lastIndex(of: "\n") {
+            text = String(text[..<lastNewline])
+        }
+        return text
+    }
+
+    private static func readTailText(path: String, maxBytes: Int) -> String? {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileSize = (attrs[.size] as? NSNumber)?.uint64Value
+        else {
+            return readPrefixText(path: path, maxBytes: maxBytes)
+        }
+        let limit = UInt64(maxBytes)
+        if fileSize <= limit {
+            return try? String(contentsOfFile: path, encoding: .utf8)
+        }
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: fileSize - limit)
+        } catch {
+            return readPrefixText(path: path, maxBytes: maxBytes)
+        }
+        let data = (try? handle.readToEnd()) ?? Data()
+        var text = String(decoding: data, as: UTF8.self)
+        // Drop the potentially torn leading partial line at the seek boundary.
+        if let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+        return text
     }
 
     private static func buildSearchCorpus(for session: MemorySessionItem) -> String {
@@ -670,41 +712,347 @@ public enum MemoryReader: Sendable {
         return excerpts
     }
 
-    private static func extractUserRequestText(_ raw: String) -> String {
-        if let open = raw.range(of: "<USER_REQUEST>"),
-           let close = raw.range(of: "</USER_REQUEST>", range: open.upperBound..<raw.endIndex)
-        {
-            return String(raw[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func parseAntigravitySessionHeader(
+        id: String,
+        path: String,
+        mtime: Date,
+        repoRootCache: inout [String: String?]
+    ) -> MemorySessionItem? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+
+        let maxTotalBytes = 1024 * 1024
+        let chunkSizes = [256 * 1024, maxTotalBytes - 256 * 1024]
+
+        var createdAt: Date?
+        var explicitCwd: String?
+        var cwdVotes: [String: Int] = [:]
+        var totalVotes = 0
+        var title: String?
+        var excerpts: [MemoryExcerpt] = []
+        var remainder = Data()
+        var reachedEOF = false
+
+        func processLine(_ lineData: Data) -> Bool {
+            guard !lineData.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
+            else { return false }
+
+            if createdAt == nil, let ts = obj["created_at"] as? String {
+                createdAt = ISO8601FastParser.parse(ts)
+            }
+            if explicitCwd == nil {
+                explicitCwd = nonEmptyTrimmed(obj["cwd"] as? String)
+                    ?? nonEmptyTrimmed(obj["workspace_path"] as? String)
+                    ?? nonEmptyTrimmed((obj["workspacePaths"] as? [String])?.first)
+            }
+            if explicitCwd == nil {
+                totalVotes += recordAntigravityToolCwdVotes(
+                    obj["tool_calls"],
+                    votes: &cwdVotes,
+                    repoRootCache: &repoRootCache
+                )
+            }
+            if let type = obj["type"] as? String, let content = obj["content"] as? String {
+                if type == "USER_INPUT" {
+                    let cleaned = extractUserRequestText(content)
+                    if !cleaned.isEmpty {
+                        if title == nil { title = firstLineSummary(cleaned) }
+                        if excerpts.count < 2 {
+                            excerpts.append(MemoryExcerpt(role: "user", snippet: String(cleaned.prefix(220))))
+                        }
+                    }
+                } else if type == "PLANNER_RESPONSE", excerpts.count < 2 {
+                    let cleaned = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty {
+                        excerpts.append(MemoryExcerpt(role: "assistant", snippet: String(cleaned.prefix(220))))
+                    }
+                }
+            }
+
+            let hasEnoughCwd = explicitCwd != nil || totalVotes >= 5
+            return createdAt != nil && title != nil && excerpts.count >= 2 && hasEnoughCwd
         }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        for chunkSize in chunkSizes {
+            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else {
+                reachedEOF = true
+                break
+            }
+            if chunk.count < chunkSize {
+                reachedEOF = true
+            }
+            var buffer = remainder
+            buffer.append(chunk)
+            remainder.removeAll(keepingCapacity: true)
+
+            var lineStart = buffer.startIndex
+            var doneEarly = false
+            while let newlineIdx = buffer[lineStart...].firstIndex(of: 0x0A) {
+                let lineSlice = buffer[lineStart..<newlineIdx]
+                if processLine(Data(lineSlice)) {
+                    doneEarly = true
+                    break
+                }
+                lineStart = buffer.index(after: newlineIdx)
+            }
+            if doneEarly {
+                break
+            }
+            if lineStart < buffer.endIndex {
+                remainder = Data(buffer[lineStart...])
+            }
+            if reachedEOF {
+                if !remainder.isEmpty {
+                    _ = processLine(remainder)
+                    remainder.removeAll()
+                }
+                break
+            }
+            // If we already found a cwd within the first 256 KB chunk, no need to read further to 1 MB.
+            if explicitCwd != nil || !cwdVotes.isEmpty {
+                break
+            }
+        }
+
+        return MemorySessionItem(
+            id: id,
+            platform: .antigravity,
+            title: title,
+            cwd: explicitCwd ?? topVotedCwd(cwdVotes),
+            createdAt: createdAt ?? mtime,
+            updatedAt: mtime,
+            filePath: path,
+            excerpts: excerpts
+        )
     }
 
-    private static func inferCwdFromAntigravityToolCalls(_ raw: Any?) -> String? {
-        guard let calls = raw as? [[String: Any]] else { return nil }
-        let fm = FileManager.default
-        for call in calls {
-            guard let args = call["args"] as? [String: Any] else { continue }
-            for key in ["Path", "path", "Cwd", "cwd", "DirectoryPath"] {
-                guard let candidate = args[key] as? String, candidate.hasPrefix("/") else { continue }
-                if candidate.contains("/.gemini/antigravity") || candidate.contains("/.agents/skills/") {
-                    continue
+    private static func extractAntigravityDialogue(
+        from content: String,
+        maxTurns: Int,
+        maxCharsPerTurn: Int
+    ) -> [MemoryExcerpt] {
+        var turns: [MemoryExcerpt] = []
+        for line in content.components(separatedBy: .newlines) where !line.isEmpty {
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = obj["type"] as? String,
+                  let rawContent = obj["content"] as? String
+            else { continue }
+
+            if type == "USER_INPUT" {
+                let cleaned = extractUserRequestText(rawContent)
+                if !cleaned.isEmpty {
+                    turns.append(MemoryExcerpt(role: "user", snippet: truncateTurn(cleaned, limit: maxCharsPerTurn)))
                 }
-                var cur = URL(fileURLWithPath: candidate).standardizedFileURL
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: cur.path, isDirectory: &isDir), !isDir.boolValue {
-                    cur = cur.deletingLastPathComponent()
-                }
-                while cur.path != "/" {
-                    if fm.fileExists(atPath: cur.appendingPathComponent(".trellis").path)
-                        || fm.fileExists(atPath: cur.appendingPathComponent(".git").path)
-                    {
-                        return cur.path
-                    }
-                    cur = cur.deletingLastPathComponent()
+            } else if type == "PLANNER_RESPONSE" {
+                let cleaned = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    turns.append(MemoryExcerpt(role: "assistant", snippet: truncateTurn(cleaned, limit: maxCharsPerTurn)))
                 }
             }
         }
-        return nil
+        return (maxTurns > 0 && turns.count > maxTurns) ? Array(turns.suffix(maxTurns)) : turns
+    }
+
+    private static func extractPiDialogue(
+        from content: String,
+        maxTurns: Int,
+        maxCharsPerTurn: Int
+    ) -> [MemoryExcerpt] {
+        var turns: [MemoryExcerpt] = []
+        for line in content.components(separatedBy: .newlines) where !line.isEmpty {
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["type"] as? String) == "message",
+                  let msg = obj["message"] as? [String: Any],
+                  let role = msg["role"] as? String,
+                  (role == "user" || role == "assistant")
+            else { continue }
+
+            let text = extractTextContent(msg["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            turns.append(MemoryExcerpt(role: role, snippet: truncateTurn(text, limit: maxCharsPerTurn)))
+        }
+        return (maxTurns > 0 && turns.count > maxTurns) ? Array(turns.suffix(maxTurns)) : turns
+    }
+
+    private static func extractClaudeDialogue(
+        from content: String,
+        maxTurns: Int,
+        maxCharsPerTurn: Int
+    ) -> [MemoryExcerpt] {
+        var turns: [MemoryExcerpt] = []
+        for line in content.components(separatedBy: .newlines) where !line.isEmpty {
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = obj["type"] as? String,
+                  (type == "user" || type == "assistant"),
+                  let msg = obj["message"] as? [String: Any]
+            else { continue }
+
+            let text = extractTextContent(msg["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            turns.append(MemoryExcerpt(role: type, snippet: truncateTurn(text, limit: maxCharsPerTurn)))
+        }
+        return (maxTurns > 0 && turns.count > maxTurns) ? Array(turns.suffix(maxTurns)) : turns
+    }
+
+    private static func extractCodexDialogue(
+        from content: String,
+        maxTurns: Int,
+        maxCharsPerTurn: Int
+    ) -> [MemoryExcerpt] {
+        var turns: [MemoryExcerpt] = []
+        for line in content.components(separatedBy: .newlines) where !line.isEmpty {
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let payload = obj["payload"] as? [String: Any],
+                  (payload["type"] as? String) == "message",
+                  let role = payload["role"] as? String,
+                  (role == "user" || role == "assistant")
+            else { continue }
+
+            let text = extractTextContent(payload["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            turns.append(MemoryExcerpt(role: role, snippet: truncateTurn(text, limit: maxCharsPerTurn)))
+        }
+        return (maxTurns > 0 && turns.count > maxTurns) ? Array(turns.suffix(maxTurns)) : turns
+    }
+
+    private static func extractTextContent(_ raw: Any?) -> String {
+        if let str = raw as? String {
+            return str
+        }
+        guard let blocks = raw as? [[String: Any]] else { return "" }
+        let parts: [String] = blocks.compactMap { block in
+            let type = (block["type"] as? String) ?? ""
+            if type == "text" || type == "input_text" || type == "output_text" || type.isEmpty {
+                return block["text"] as? String
+            }
+            return nil
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private static func truncateTurn(_ text: String, limit: Int) -> String {
+        guard limit > 0, text.count > limit else { return text }
+        return String(text.prefix(limit)) + "\n…"
+    }
+
+    private static func nonEmptyTrimmed(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func unwrapArgString(_ raw: Any?) -> String? {
+        guard let str = raw as? String else { return nil }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") {
+            if let data = trimmed.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(String.self, from: data) {
+                let cleaned = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleaned.isEmpty ? nil : cleaned
+            }
+        }
+        return trimmed
+    }
+
+    private static func stripXMLBlock(_ text: String, tag: String) -> String {
+        let openTag = "<\(tag)>"
+        let closeTag = "</\(tag)>"
+        var result = text
+        while let open = result.range(of: openTag),
+              let close = result.range(of: closeTag, range: open.upperBound..<result.endIndex) {
+            result.removeSubrange(open.lowerBound..<close.upperBound)
+        }
+        return result
+    }
+
+    private static func extractUserRequestText(_ raw: String) -> String {
+        var cleaned = stripXMLBlock(raw, tag: "ADDITIONAL_METADATA")
+        cleaned = stripXMLBlock(cleaned, tag: "USER_SETTINGS_CHANGE")
+        if let open = cleaned.range(of: "<USER_REQUEST>"),
+           let close = cleaned.range(of: "</USER_REQUEST>", range: open.upperBound..<cleaned.endIndex)
+        {
+            return String(cleaned[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @discardableResult
+    private static func recordAntigravityToolCwdVotes(
+        _ raw: Any?,
+        votes: inout [String: Int],
+        repoRootCache: inout [String: String?]
+    ) -> Int {
+        guard let calls = raw as? [[String: Any]] else { return 0 }
+        let fm = FileManager.default
+        var addedVotes = 0
+        for call in calls {
+            guard let args = call["args"] as? [String: Any] else { continue }
+            for key in ["Path", "path", "Cwd", "cwd", "DirectoryPath"] {
+                guard let candidate = unwrapArgString(args[key]), candidate.hasPrefix("/") else { continue }
+                let normalized = candidate.replacingOccurrences(of: "\\", with: "/")
+                if normalized.contains("/.gemini/antigravity")
+                    || normalized.contains("/.gemini/config/")
+                    || normalized.contains("/.agents/skills/") {
+                    continue
+                }
+                let root: String?
+                if let cached = repoRootCache[normalized] {
+                    root = cached
+                } else {
+                    var cur = URL(fileURLWithPath: candidate).standardizedFileURL
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: cur.path, isDirectory: &isDir), !isDir.boolValue {
+                        cur = cur.deletingLastPathComponent()
+                    }
+                    let startDir = cur.path
+                    if let cachedDir = repoRootCache[startDir] {
+                        root = cachedDir
+                        repoRootCache[normalized] = cachedDir
+                    } else {
+                        var visited: [String] = []
+                        var found: String?
+                        while cur.path != "/" {
+                            if let cachedAncestor = repoRootCache[cur.path] {
+                                found = cachedAncestor
+                                break
+                            }
+                            visited.append(cur.path)
+                            if fm.fileExists(atPath: cur.appendingPathComponent(".trellis").path)
+                                || fm.fileExists(atPath: cur.appendingPathComponent(".git").path)
+                            {
+                                found = cur.path
+                                break
+                            }
+                            cur = cur.deletingLastPathComponent()
+                        }
+                        for dir in visited {
+                            repoRootCache[dir] = found
+                        }
+                        repoRootCache[normalized] = found
+                        root = found
+                    }
+                }
+                if let root {
+                    votes[root, default: 0] += 1
+                    addedVotes += 1
+                }
+            }
+        }
+        return addedVotes
+    }
+
+    private static func topVotedCwd(_ votes: [String: Int]) -> String? {
+        votes.max { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.key > rhs.key
+        }?.key
     }
 
     private static func firstLineSummary(_ text: String) -> String? {
