@@ -34,6 +34,13 @@ public enum DocsSubMode: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum UpgradePopoverMode: String, CaseIterable, Identifiable, Sendable {
+    case current
+    case batch
+
+    public var id: String { rawValue }
+}
+
 public struct StatusToast: Equatable, Identifiable, Sendable {
     public let id: UUID
     public let message: String
@@ -87,8 +94,14 @@ public struct HUDDataProvider: Sendable {
     public var searchMemory: @Sendable (String, String?) -> [MemorySessionItem]
     public var loadMemorySession: @Sendable (MemorySessionItem) -> [MemoryExcerpt]
     public var runTaskAction: @Sendable (ActionKind, String, String) async -> ActionResult
+    public var resolveCLIVersion: @Sendable () -> String?
+    public var runSpecCheck: @Sendable (String) async -> ActionResult
+    public var runProjectUpdate: @Sendable (String, TrellisUpdateMode) async -> ActionResult
     public var getHookStatuses: @Sendable () -> [AgentHookStatusInfo]
     public var configureHook: @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo
+    public var getLaunchAtLoginStatus: @Sendable () -> LaunchAtLoginStatus
+    public var setLaunchAtLogin: @Sendable (Bool) throws -> LaunchAtLoginStatus
+    public var syncLaunchAtLogin: @Sendable () -> LaunchAtLoginStatus
 
     public init(
         loadConfig: @escaping @Sendable () -> HUDConfig,
@@ -105,8 +118,30 @@ public struct HUDDataProvider: Sendable {
             MemoryReader.loadSessionExcerpts(for: $0)
         },
         runTaskAction: @escaping @Sendable (ActionKind, String, String) async -> ActionResult,
+        resolveCLIVersion: @escaping @Sendable () -> String? = { nil },
+        runSpecCheck: @escaping @Sendable (String) async -> ActionResult = { _ in
+            ActionResult(success: false, action: .specCheck, exitCode: 1, message: "Not configured")
+        },
+        runProjectUpdate: @escaping @Sendable (String, TrellisUpdateMode) async -> ActionResult = { _, mode in
+            let kind: ActionKind = switch mode {
+            case .dryRunDiff: .trellisUpdateDryRun
+            case .safeSkip: .trellisUpdateSafe
+            case .safeCreateNew: .trellisUpdateCreateNew
+            }
+            return ActionResult(
+                success: false,
+                action: kind,
+                exitCode: 1,
+                message: "Not configured"
+            )
+        },
         getHookStatuses: @escaping @Sendable () -> [AgentHookStatusInfo],
-        configureHook: @escaping @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo
+        configureHook: @escaping @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo,
+        getLaunchAtLoginStatus: @escaping @Sendable () -> LaunchAtLoginStatus = { LaunchAtLoginStatus() },
+        setLaunchAtLogin: @escaping @Sendable (Bool) throws -> LaunchAtLoginStatus = { _ in
+            throw LaunchAtLoginError.notBundledApp
+        },
+        syncLaunchAtLogin: @escaping @Sendable () -> LaunchAtLoginStatus = { LaunchAtLoginStatus() }
     ) {
         self.loadConfig = loadConfig
         self.saveConfig = saveConfig
@@ -120,14 +155,21 @@ public struct HUDDataProvider: Sendable {
         self.searchMemory = searchMemory
         self.loadMemorySession = loadMemorySession
         self.runTaskAction = runTaskAction
+        self.resolveCLIVersion = resolveCLIVersion
+        self.runSpecCheck = runSpecCheck
+        self.runProjectUpdate = runProjectUpdate
         self.getHookStatuses = getHookStatuses
         self.configureHook = configureHook
+        self.getLaunchAtLoginStatus = getLaunchAtLoginStatus
+        self.setLaunchAtLogin = setLaunchAtLogin
+        self.syncLaunchAtLogin = syncLaunchAtLogin
     }
 
     /// Production data provider wired directly to all `TrellisCore` Scanner, Runtime, and IPC engines.
     public static func live(
         configStore: ConfigStore = ConfigStore(),
-        actionRunner: TaskActionRunner = TaskActionRunner()
+        actionRunner: TaskActionRunner = TaskActionRunner(),
+        launchAtLoginManager: LaunchAtLoginManager = LaunchAtLoginManager.live()
     ) -> HUDDataProvider {
         let installer = HookInstaller(configStore: configStore)
         return HUDDataProvider(
@@ -193,6 +235,22 @@ public struct HUDDataProvider: Sendable {
                     return ActionResult(success: false, action: action, exitCode: 1, message: "Unsupported action")
                 }
             },
+            resolveCLIVersion: {
+                TaskActionRunner.resolveInstalledTrellisVersion()
+            },
+            runSpecCheck: { projectPath in
+                await actionRunner.runSpecCheck(projectPath: projectPath)
+            },
+            runProjectUpdate: { projectPath, mode in
+                switch mode {
+                case .dryRunDiff:
+                    return await actionRunner.previewTrellisUpdate(projectPath: projectPath, includeDiff: true)
+                case .safeSkip:
+                    return await actionRunner.runSafeTrellisUpdate(projectPath: projectPath)
+                case .safeCreateNew:
+                    return await actionRunner.runCreateNewTrellisUpdate(projectPath: projectPath)
+                }
+            },
             getHookStatuses: {
                 installer.allStatuses().map { st in
                     AgentHookStatusInfo(
@@ -216,6 +274,15 @@ public struct HUDDataProvider: Sendable {
                     isSupported: true,
                     detail: st.agent == .antigravity ? "Hooks + trellis mem" : nil
                 )
+            },
+            getLaunchAtLoginStatus: {
+                launchAtLoginManager.currentStatus()
+            },
+            setLaunchAtLogin: { enabled in
+                try launchAtLoginManager.setEnabled(enabled)
+            },
+            syncLaunchAtLogin: {
+                launchAtLoginManager.syncExistingAgentIfNeeded()
             }
         )
     }
@@ -235,8 +302,14 @@ public final class HUDStore {
     public var selectedTab: WorkbenchTab = .flow
     public var docsSubMode: DocsSubMode = .taskDocs
     public var showMenuBarIcon: Bool
+    public var launchAtLoginStatus: LaunchAtLoginStatus
+    public var isUpdatingLaunchAtLogin: Bool = false
     public var workbenchSize: CGSize
     public var notchEarWidth: Double
+
+    public var launchAtLogin: Bool {
+        launchAtLoginStatus.isEnabled
+    }
 
     public var language: AppLanguage {
         config.language
@@ -305,6 +378,17 @@ public final class HUDStore {
     public var isRefreshing: Bool = false
     public var runningAction: ActionKind?
     public var lastActionResult: ActionResult?
+    public var installedCLIVersion: String?
+    public var isUpgradePopoverOpen: Bool = false
+    public var upgradePopoverMode: UpgradePopoverMode = .current
+    public var isRunningUpgradeAction: Bool = false
+    public var upgradeActionResult: ActionResult?
+    public var batchExcludedProjectPaths: Set<String> = []
+    public var batchUpdateItems: [BatchProjectUpdateItem] = []
+    public var isRunningBatchUpgrade: Bool = false
+    public var inspectedBatchProjectPath: String?
+    public var isRunningSpecCheck: Bool = false
+    public var specCheckResult: ActionResult?
     public var statusToast: StatusToast?
 
     // MARK: App Shell Callbacks (wired by AppDelegate / HUDPanelController)
@@ -314,6 +398,7 @@ public final class HUDStore {
     public var onEdgeAnchorChanged: ((EdgeAnchor) -> Void)?
     public var onNotchLayoutChanged: (() -> Void)?
     public var onMenuBarVisibilityChanged: ((Bool) -> Void)?
+    public var onLaunchAtLoginChanged: ((LaunchAtLoginStatus) -> Void)?
     public var onLanguageChanged: ((L10n) -> Void)?
     public var onWatchedPathsChanged: (([String]) -> Void)?
     public var onAttentionAlert: ((AgentSessionState) -> Void)?
@@ -347,6 +432,10 @@ public final class HUDStore {
         let loaded = provider.loadConfig()
         self.config = loaded
         self.selectedProjectPath = loaded.selectedProjectPath
+        self.launchAtLoginStatus = LaunchAtLoginStatus(
+            isSupported: false,
+            isEnabled: loaded.launchAtLogin
+        )
         if UserDefaults.standard.object(forKey: Self.showMenuBarIconDefaultsKey) != nil {
             self.showMenuBarIcon = UserDefaults.standard.bool(forKey: Self.showMenuBarIconDefaultsKey)
         } else {
@@ -391,6 +480,50 @@ public final class HUDStore {
             return match
         }
         return specs.first
+    }
+
+    public var oversizedSpecCount: Int {
+        specs.filter { $0.budgetStatus == .oversized }.count
+    }
+
+    public var softOversizedSpecCount: Int {
+        specs.filter { $0.budgetStatus == .softOversized }.count
+    }
+
+    public func versionDrift(for project: ProjectInfo) -> TrellisVersionDrift {
+        TrellisVersionComparator.compare(
+            projectVersion: project.trellisVersion,
+            cliVersion: installedCLIVersion
+        )
+    }
+
+    public var selectedProjectVersionDrift: TrellisVersionDrift {
+        guard let project = selectedProject else { return .unknown }
+        return versionDrift(for: project)
+    }
+
+    public var selectedProjectNeedsUpdate: Bool {
+        let drift = selectedProjectVersionDrift
+        return drift == .outdated || drift == .differentChannel
+    }
+
+    public var outdatedProjects: [ProjectInfo] {
+        projects.filter { project in
+            let drift = versionDrift(for: project)
+            return drift == .outdated || drift == .differentChannel
+        }
+    }
+
+    public var hasAnyOutdatedProjects: Bool {
+        !outdatedProjects.isEmpty
+    }
+
+    public var selectedBatchProjects: [ProjectInfo] {
+        outdatedProjects.filter { !batchExcludedProjectPaths.contains($0.path) }
+    }
+
+    public var batchConflictItems: [BatchProjectUpdateItem] {
+        batchUpdateItems.filter { !$0.conflictPaths.isEmpty }
     }
 
     public var selectedChannel: ChannelInfo? {
@@ -507,6 +640,7 @@ public final class HUDStore {
         isSettingsOpen.toggle()
         if isSettingsOpen {
             refreshHookStatuses()
+            refreshLaunchAtLoginStatus()
         }
     }
 
@@ -555,6 +689,89 @@ public final class HUDStore {
         onMenuBarVisibilityChanged?(visible)
     }
 
+    public func syncLaunchAtLoginOnLaunch() {
+        let currentProvider = provider
+        Task { [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                currentProvider.syncLaunchAtLogin()
+            }.value
+            guard let self else { return }
+            self.applyLaunchAtLoginStatus(status, persistIfChanged: true)
+        }
+    }
+
+    public func refreshLaunchAtLoginStatus() {
+        let currentProvider = provider
+        Task { [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                currentProvider.getLaunchAtLoginStatus()
+            }.value
+            guard let self else { return }
+            self.applyLaunchAtLoginStatus(status, persistIfChanged: true)
+        }
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        guard !isUpdatingLaunchAtLogin else { return }
+        isUpdatingLaunchAtLogin = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let outcome: Result<LaunchAtLoginStatus, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try currentProvider.setLaunchAtLogin(enabled) }
+            }.value
+            guard let self else { return }
+            self.isUpdatingLaunchAtLogin = false
+            switch outcome {
+            case .success(let status):
+                self.applyLaunchAtLoginStatus(status, persistIfChanged: true)
+                if enabled && status.isDisabledBySystem {
+                    self.showToast(
+                        self.l10n.t(
+                            "Disabled in System Settings → Login Items. Re-enable Trellis HUD there.",
+                            "已在「系统设置 → 登录项与扩展」中被禁用，请在系统设置中重新允许。"
+                        ),
+                        isError: true
+                    )
+                } else {
+                    self.showToast(self.l10n.t(
+                        status.isEnabled ? "Launch at login enabled" : "Launch at login disabled",
+                        status.isEnabled ? "已开启开机自动启动" : "已关闭开机自动启动"
+                    ))
+                }
+            case .failure(let error):
+                self.refreshLaunchAtLoginStatus()
+                let message: String
+                if let loginError = error as? LaunchAtLoginError, loginError == .notBundledApp {
+                    message = self.l10n.t(
+                        "Launch at login requires the packaged TrellisHUD.app bundle.",
+                        "开机自动启动仅在打包后的 TrellisHUD.app 中可用。"
+                    )
+                } else {
+                    message = self.l10n.t(
+                        "Failed to update launch at login: \(error.localizedDescription)",
+                        "更新开机自启失败：\(error.localizedDescription)"
+                    )
+                }
+                self.showToast(message, isError: true)
+            }
+        }
+    }
+
+    public func toggleLaunchAtLogin() {
+        setLaunchAtLogin(!launchAtLogin)
+    }
+
+    private func applyLaunchAtLoginStatus(_ status: LaunchAtLoginStatus, persistIfChanged: Bool) {
+        if launchAtLoginStatus != status {
+            launchAtLoginStatus = status
+        }
+        onLaunchAtLoginChanged?(status)
+        if persistIfChanged, status.isSupported, config.launchAtLogin != status.isEnabled {
+            config.launchAtLogin = status.isEnabled
+            persistConfig()
+        }
+    }
+
     public func setAutoFollowFocus(_ enabled: Bool) {
         guard config.autoFollowFocus != enabled else { return }
         config.autoFollowFocus = enabled
@@ -594,6 +811,9 @@ public final class HUDStore {
         selectedDocContent = ""
         lastLoadedDocTaskDir = nil
         selectedSpecPath = nil
+        specCheckResult = nil
+        upgradeActionResult = nil
+        isUpgradePopoverOpen = false
         historyDirty = true
         historyLoadedForProject = nil
         refreshSelectedProjectDetails()
@@ -742,11 +962,17 @@ public final class HUDStore {
         let query = historyQuery
 
         refreshTask = Task { [weak self] in
-            let discovered = await Task.detached(priority: .userInitiated) {
-                currentProvider.discoverProjects(roots, dynamicProjects)
+            let (discovered, cliVersion) = await Task.detached(priority: .userInitiated) {
+                (
+                    currentProvider.discoverProjects(roots, dynamicProjects),
+                    currentProvider.resolveCLIVersion()
+                )
             }.value
             guard !Task.isCancelled, let self else { return }
 
+            if self.installedCLIVersion != cliVersion {
+                self.installedCLIVersion = cliVersion
+            }
             if self.projects != discovered {
                 self.projects = discovered
             }
@@ -1045,6 +1271,252 @@ public final class HUDStore {
 
     public func runArchiveTask() {
         runAction(.archive)
+    }
+
+    // MARK: Spec Health & Safe Project Upgrade Actions
+
+    public func runSpecCheck() {
+        guard !isRunningSpecCheck else { return }
+        guard let projectPath = selectedProject?.path else {
+            showToast(l10n.t("Select a Trellis project first", "请先选择一个 Trellis 项目"), isError: true)
+            return
+        }
+        isRunningSpecCheck = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.runSpecCheck(projectPath)
+            guard let self else { return }
+            self.isRunningSpecCheck = false
+            guard self.selectedProject?.path == projectPath else { return }
+            self.specCheckResult = result
+            if !result.success {
+                let firstLine = (result.message.isEmpty ? result.stderr : result.message)
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map(String.init) ?? self.l10n.t("Spec check failed", "Spec 体检失败")
+                self.showToast(firstLine, isError: true)
+            }
+        }
+    }
+
+    public func dismissSpecCheckResult() {
+        specCheckResult = nil
+    }
+
+    public func copySpecCleanupPrompt() {
+        guard let project = selectedProject else { return }
+        let limits = SpecAndGitAnalyzer.readSpecBudgetLimits(projectPath: project.path)
+        let prompt = SpecAndGitAnalyzer.buildSpecCleanupPrompt(
+            specs: specs,
+            projectName: project.name,
+            limits: limits
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        showToast(l10n.t("Spec cleanup prompt copied", "已复制 Spec 清理提示词"))
+    }
+
+    public var upgradeConflictPaths: [String] {
+        guard let result = upgradeActionResult else { return [] }
+        return TaskActionRunner.extractConflictPaths(from: result.stdout)
+    }
+
+    public func runUpdateDryRun() {
+        runProjectUpdateAction(mode: .dryRunDiff)
+    }
+
+    public func runSafeProjectUpdate() {
+        runProjectUpdateAction(mode: .safeSkip)
+    }
+
+    public func runCreateNewAndCopyMergePrompt() {
+        runProjectUpdateAction(mode: .safeCreateNew)
+    }
+
+    public func copyMergeNewFilesPrompt(overridePaths: [String]? = nil) {
+        guard let project = selectedProject else { return }
+        let paths = overridePaths ?? upgradeConflictPaths
+        let prompt = TaskActionRunner.buildMergeNewFilesPrompt(
+            projectName: project.name,
+            conflictPaths: paths
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        showToast(l10n.t(
+            paths.isEmpty ? "AI merge prompt copied" : "AI merge prompt copied (\(paths.count) file(s))",
+            paths.isEmpty ? "已复制 AI 合并提示词" : "已复制 AI 合并提示词（共 \(paths.count) 个文件）"
+        ))
+    }
+
+    private func runProjectUpdateAction(mode: TrellisUpdateMode) {
+        guard !isRunningUpgradeAction else { return }
+        guard let project = selectedProject else {
+            showToast(l10n.t("Select a Trellis project first", "请先选择一个 Trellis 项目"), isError: true)
+            return
+        }
+        let projectPath = project.path
+        let projectName = project.name
+        isRunningUpgradeAction = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.runProjectUpdate(projectPath, mode)
+            guard let self else { return }
+            self.isRunningUpgradeAction = false
+            guard self.selectedProject?.path == projectPath else { return }
+            self.upgradeActionResult = result
+            if result.success {
+                switch mode {
+                case .dryRunDiff:
+                    break
+                case .safeSkip:
+                    self.showToast(self.l10n.t("Workspace Trellis updated", "工作区 Trellis 已安全升级"))
+                    self.refreshAll()
+                case .safeCreateNew:
+                    let createdPaths = TaskActionRunner.extractConflictPaths(from: result.stdout)
+                    if !createdPaths.isEmpty {
+                        let prompt = TaskActionRunner.buildMergeNewFilesPrompt(
+                            projectName: projectName,
+                            conflictPaths: createdPaths
+                        )
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(prompt, forType: .string)
+                        self.showToast(self.l10n.t(
+                            "Updated with \(createdPaths.count) .new file(s) — AI merge prompt copied",
+                            "已升级并生成 \(createdPaths.count) 份 .new 副本，AI 合并提示词已复制"
+                        ))
+                    } else {
+                        self.showToast(self.l10n.t("Workspace Trellis updated (no conflicts)", "工作区 Trellis 已升级（无冲突文件）"))
+                    }
+                    self.refreshAll()
+                }
+            } else {
+                let firstLine = (result.message.isEmpty ? result.stderr : result.message)
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map(String.init) ?? self.l10n.t("Trellis update failed", "Trellis 升级失败")
+                self.showToast(firstLine, isError: true)
+            }
+        }
+    }
+
+    public func openUpgradePopover() {
+        upgradePopoverMode = selectedProjectNeedsUpdate ? .current : .batch
+        isUpgradePopoverOpen.toggle()
+    }
+
+    public func toggleBatchProjectSelection(_ projectPath: String) {
+        if batchExcludedProjectPaths.contains(projectPath) {
+            batchExcludedProjectPaths.remove(projectPath)
+        } else {
+            batchExcludedProjectPaths.insert(projectPath)
+        }
+    }
+
+    public func runBatchUpgrade(createNew: Bool = true) {
+        guard !isRunningBatchUpgrade && !isRunningUpgradeAction else { return }
+        let targets = selectedBatchProjects
+        guard !targets.isEmpty else {
+            showToast(l10n.t("Select at least one outdated workspace", "请至少勾选一个可升级工作区"), isError: true)
+            return
+        }
+
+        isRunningBatchUpgrade = true
+        inspectedBatchProjectPath = nil
+        batchUpdateItems = targets.map { project in
+            BatchProjectUpdateItem(
+                projectName: project.name,
+                projectPath: project.path,
+                fromVersion: project.trellisVersion,
+                state: .pending
+            )
+        }
+
+        let mode: TrellisUpdateMode = createNew ? .safeCreateNew : .safeSkip
+        let currentProvider = provider
+
+        Task { [weak self] in
+            guard let self else { return }
+            for idx in self.batchUpdateItems.indices {
+                let targetPath = self.batchUpdateItems[idx].projectPath
+                self.batchUpdateItems[idx].state = .running
+
+                let result = await currentProvider.runProjectUpdate(targetPath, mode)
+                guard idx < self.batchUpdateItems.count,
+                      self.batchUpdateItems[idx].projectPath == targetPath else { continue }
+
+                self.batchUpdateItems[idx].result = result
+                if result.success {
+                    let conflicts = createNew ? TaskActionRunner.extractConflictPaths(from: result.stdout) : []
+                    self.batchUpdateItems[idx].conflictPaths = conflicts
+                    self.batchUpdateItems[idx].state = conflicts.isEmpty ? .succeededClean : .succeededWithNewFiles
+                } else {
+                    self.batchUpdateItems[idx].state = .failed
+                }
+            }
+
+            self.isRunningBatchUpgrade = false
+            let succeeded = self.batchUpdateItems.filter {
+                $0.state == .succeededClean || $0.state == .succeededWithNewFiles
+            }.count
+            let failed = self.batchUpdateItems.filter { $0.state == .failed }.count
+            let conflictItems = self.batchConflictItems
+
+            if createNew && !conflictItems.isEmpty {
+                let prompt = TaskActionRunner.buildBatchMergeNewFilesPrompt(items: self.batchUpdateItems)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(prompt, forType: .string)
+                let totalNewFiles = conflictItems.reduce(0) { $0 + $1.conflictPaths.count }
+                self.showToast(self.l10n.t(
+                    "Updated \(succeeded) workspace(s); \(totalNewFiles) .new file(s) across \(conflictItems.count) repo(s) — AI merge prompt copied",
+                    "已完成 \(succeeded) 个工作区升级（\(conflictItems.count) 个项目含 \(totalNewFiles) 份 .new，跨项目 AI 合并提示词已复制）"
+                ), isError: failed > 0)
+            } else if failed > 0 {
+                self.showToast(self.l10n.t(
+                    "Batch update finished: \(succeeded) succeeded, \(failed) failed",
+                    "批量升级完成：\(succeeded) 个成功，\(failed) 个失败"
+                ), isError: true)
+            } else {
+                self.showToast(self.l10n.t(
+                    "Updated \(succeeded) workspace(s) cleanly",
+                    "已完成 \(succeeded) 个工作区一键升级（全部无冲突）"
+                ))
+            }
+
+            self.refreshAll()
+        }
+    }
+
+    public func copyBatchMergeNewFilesPrompt() {
+        let prompt = TaskActionRunner.buildBatchMergeNewFilesPrompt(items: batchUpdateItems)
+        let count = batchConflictItems.reduce(0) { $0 + $1.conflictPaths.count }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        showToast(l10n.t(
+            "Batch AI merge prompt copied (\(count) .new file(s))",
+            "已复制跨项目 AI 合并提示词（共 \(count) 份 .new）"
+        ))
+    }
+
+    public func copySingleBatchItemMergePrompt(_ item: BatchProjectUpdateItem) {
+        let prompt = TaskActionRunner.buildMergeNewFilesPrompt(
+            projectName: item.projectName,
+            conflictPaths: item.conflictPaths
+        )
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        showToast(l10n.t(
+            "AI merge prompt copied for \(item.projectName)",
+            "已复制 \(item.projectName) 的 AI 合并提示词"
+        ))
+    }
+
+    public func copyInteractiveUpdateCommand() {
+        guard let projectPath = selectedProject?.path else { return }
+        let quotedPath = HookInstaller.shellSingleQuote(projectPath)
+        let cmd = "cd \(quotedPath) && trellis update --migrate"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showToast(l10n.t("Interactive update command copied", "已复制终端交互升级命令"))
     }
 
     private func runAction(_ action: ActionKind) {

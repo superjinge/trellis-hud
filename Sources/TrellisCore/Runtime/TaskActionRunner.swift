@@ -70,12 +70,20 @@ public struct TaskActionRunner: Sendable {
     }
 
     public static func augmentedEnvironment(
-        base: [String: String] = ProcessInfo.processInfo.environment
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        prependingDir: String? = nil
     ) -> [String: String] {
         var env = base
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var current = env["PATH"] ?? ""
+        if let prependingDir, !prependingDir.isEmpty {
+            let existing = current.split(separator: ":").map(String.init)
+            if !existing.contains(prependingDir) {
+                current = current.isEmpty ? prependingDir : "\(prependingDir):\(current)"
+            }
+        }
         env["PATH"] = ensurePathEntries(
-            currentPath: env["PATH"],
+            currentPath: current,
             required: ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.local/bin"]
         )
         return env
@@ -128,6 +136,25 @@ public struct TaskActionRunner: Sendable {
             }
         }
         return nil
+    }
+
+    /// Resolves the installed global `trellis` CLI version cleanly by running `trellis --version` in `/tmp`
+    /// so outdated project banners never pollute the output.
+    public static func resolveInstalledTrellisVersion() -> String? {
+        guard let trellis = resolveTrellisCLI() else { return nil }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        var env = augmentedEnvironment(prependingDir: binDir)
+        env["NO_COLOR"] = "1"
+        let result = SubprocessRunner.run(
+            executable: trellis,
+            arguments: ["--version"],
+            currentDirectory: "/tmp",
+            environment: env,
+            timeoutSeconds: 4.0
+        )
+        guard result.succeeded else { return nil }
+        let cleaned = stripANSI(result.stdout)
+        return TrellisVersionComparator.extractVersion(from: cleaned)
     }
 
     // MARK: - Task Actions
@@ -210,18 +237,224 @@ public struct TaskActionRunner: Sendable {
         return lastResult
     }
 
+    // MARK: - Spec Health & Safe Trellis Upgrade Actions
+
+    /// Runs `python3 .trellis/scripts/task.py spec-check` for the given project.
+    public func runSpecCheck(projectPath: String) async -> ActionResult {
+        let start = Date()
+        let normalized = ConfigStore.normalizePath(projectPath)
+        let scriptPath = URL(fileURLWithPath: normalized).appendingPathComponent(".trellis/scripts/task.py").path
+        guard FileManager.default.fileExists(atPath: scriptPath) else {
+            return ActionResult(
+                success: false,
+                action: .specCheck,
+                exitCode: 1,
+                message: "Missing .trellis/scripts/task.py in project",
+                durationMs: Int(Date().timeIntervalSince(start) * 1000)
+            )
+        }
+        let result = await Self.runProcess(
+            action: .specCheck,
+            executable: Self.resolvePythonCommand(),
+            arguments: [scriptPath, "spec-check"],
+            cwd: normalized,
+            environment: Self.augmentedEnvironment(),
+            timeoutSeconds: 15.0
+        )
+        if !result.success {
+            let combined = "\(result.stdout)\n\(result.stderr)\n\(result.message)".lowercased()
+            if combined.contains("invalid choice: 'spec-check'") || combined.contains("unrecognized arguments") {
+                return ActionResult(
+                    success: false,
+                    action: .specCheck,
+                    exitCode: result.exitCode,
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    message: "This workspace's task.py predates spec-check — run Trellis Update first.",
+                    durationMs: result.durationMs
+                )
+            }
+        }
+        return result
+    }
+
+    /// Runs read-only `trellis update --dry-run --migrate --diff` to preview template changes and unified diffs.
+    /// Automatically falls back without `--diff` if an older global CLI does not recognize the flag.
+    public func previewTrellisUpdate(projectPath: String, includeDiff: Bool = true) async -> ActionResult {
+        guard let trellis = Self.resolveTrellisCLI() else {
+            return ActionResult(
+                success: false,
+                action: .trellisUpdateDryRun,
+                exitCode: 127,
+                message: "trellis CLI not found in PATH"
+            )
+        }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        var env = Self.augmentedEnvironment(prependingDir: binDir)
+        env["NO_COLOR"] = "1"
+        let normalized = ConfigStore.normalizePath(projectPath)
+        var args = ["update", "--dry-run", "--migrate"]
+        if includeDiff {
+            args.append("--diff")
+        }
+        let result = await Self.runProcess(
+            action: .trellisUpdateDryRun,
+            executable: trellis,
+            arguments: args,
+            cwd: normalized,
+            environment: env,
+            timeoutSeconds: 30.0
+        )
+        if includeDiff && !result.success {
+            let combined = "\(result.stdout)\n\(result.stderr)\n\(result.message)".lowercased()
+            if combined.contains("unknown option") && combined.contains("--diff") {
+                return await Self.runProcess(
+                    action: .trellisUpdateDryRun,
+                    executable: trellis,
+                    arguments: ["update", "--dry-run", "--migrate"],
+                    cwd: normalized,
+                    environment: env,
+                    timeoutSeconds: 30.0
+                )
+            }
+        }
+        return result
+    }
+
+    /// Runs non-destructive `trellis update --skip-all --migrate` (auto-updates unmodified templates,
+    /// applies safe migrations, rotates old backups, and preserves all user-modified files).
+    public func runSafeTrellisUpdate(projectPath: String) async -> ActionResult {
+        guard let trellis = Self.resolveTrellisCLI() else {
+            return ActionResult(
+                success: false,
+                action: .trellisUpdateSafe,
+                exitCode: 127,
+                message: "trellis CLI not found in PATH"
+            )
+        }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        var env = Self.augmentedEnvironment(prependingDir: binDir)
+        env["NO_COLOR"] = "1"
+        let normalized = ConfigStore.normalizePath(projectPath)
+        return await Self.runProcess(
+            action: .trellisUpdateSafe,
+            executable: trellis,
+            arguments: ["update", "--skip-all", "--migrate"],
+            cwd: normalized,
+            environment: env,
+            timeoutSeconds: 60.0
+        )
+    }
+
+    /// Runs non-destructive `trellis update --create-new --migrate` (auto-updates unmodified templates
+    /// and writes `<path>.new` beside user-modified files so AI or the user can merge cleanly).
+    public func runCreateNewTrellisUpdate(projectPath: String) async -> ActionResult {
+        guard let trellis = Self.resolveTrellisCLI() else {
+            return ActionResult(
+                success: false,
+                action: .trellisUpdateCreateNew,
+                exitCode: 127,
+                message: "trellis CLI not found in PATH"
+            )
+        }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        var env = Self.augmentedEnvironment(prependingDir: binDir)
+        env["NO_COLOR"] = "1"
+        let normalized = ConfigStore.normalizePath(projectPath)
+        return await Self.runProcess(
+            action: .trellisUpdateCreateNew,
+            executable: trellis,
+            arguments: ["update", "--create-new", "--migrate"],
+            cwd: normalized,
+            environment: env,
+            timeoutSeconds: 60.0
+        )
+    }
+
+    /// Extracts user-modified paths (`? <path>`) or created `.new` files (`✓ Created: <path>.new`)
+    /// from `trellis update` output.
+    public static func extractConflictPaths(from updateOutput: String) -> [String] {
+        var seen = Set<String>()
+        var paths: [String] = []
+        for rawLine in updateOutput.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            var candidate: String?
+            if trimmed.hasPrefix("✓ Created: ") {
+                let raw = String(trimmed.dropFirst("✓ Created: ".count)).trimmingCharacters(in: .whitespaces)
+                candidate = raw.hasSuffix(".new") ? String(raw.dropLast(4)) : raw
+            } else if trimmed.hasPrefix("? ") {
+                candidate = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+            if let path = candidate, !path.isEmpty, seen.insert(path).inserted {
+                paths.append(path)
+            }
+        }
+        return paths
+    }
+
+    /// Builds a structured AI merge prompt for `.new` template copies generated by `trellis update --create-new`.
+    public static func buildMergeNewFilesPrompt(projectName: String, conflictPaths: [String]) -> String {
+        var lines: [String] = [
+            "我刚在项目 \(projectName) 中执行了 `trellis update --create-new --migrate`，以下本地修改过的文件旁生成了 `.new` 新模板副本：",
+        ]
+        if conflictPaths.isEmpty {
+            lines.append("- （请先扫描项目下所有由 Trellis 生成的 `*.new` 文件）")
+        } else {
+            for path in conflictPaths {
+                lines.append("- `\(path)` ↔ `\(path).new`")
+            }
+        }
+        lines.append("")
+        lines.append("请帮我逐个对比原文件与 `.new` 的差异：")
+        lines.append("1. 完整保留我原有的项目定制配置/规则（不要丢失本地修改）；")
+        lines.append("2. 合入 `.new` 中新版本模板的新增字段、修复或说明；")
+        lines.append("3. 合并确认无误后删除对应的 `*.new` 文件，并汇报每个文件合入了哪些变化。")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Builds a combined multi-workspace AI merge prompt with absolute paths for all projects
+    /// that generated `.new` files during a batch `trellis update --create-new --migrate` run.
+    public static func buildBatchMergeNewFilesPrompt(items: [BatchProjectUpdateItem]) -> String {
+        let withConflicts = items.filter { !$0.conflictPaths.isEmpty }
+        var lines: [String] = [
+            "我刚通过 Trellis HUD 批量执行了 `trellis update --create-new --migrate`，以下工作区中存在本地修改过的模板文件，已在原文件旁生成对应的 `.new` 副本：",
+        ]
+
+        if withConflicts.isEmpty {
+            lines.append("- （暂无需要人工/AI 合并的 `.new` 文件）")
+        } else {
+            for item in withConflicts {
+                let normalizedRoot = ConfigStore.normalizePath(item.projectPath)
+                lines.append("")
+                lines.append("### \(item.projectName) (`\(normalizedRoot)`)")
+                for rel in item.conflictPaths {
+                    let absOrig = URL(fileURLWithPath: normalizedRoot).appendingPathComponent(rel).path
+                    lines.append("- `\(absOrig)` ↔ `\(absOrig).new`")
+                }
+            }
+        }
+
+        lines.append("")
+        lines.append("请逐个工作区、逐个文件对比原文件与 `.new` 的差异并替我决策合并：")
+        lines.append("1. 保留每个工作区原有的本地定制配置/规则（不要覆盖丢失）；")
+        lines.append("2. 合入 `.new` 模板中的新版本改进、新增字段与修复；")
+        lines.append("3. 确认无误后删除对应的 `*.new` 文件，最后按工作区汇总每个文件的合并决策与改动。")
+        return lines.joined(separator: "\n")
+    }
+
     // MARK: - Channel Worker Actions
 
     public func interruptWorker(projectPath: String, channel: String, worker: String) async -> ActionResult {
         guard let trellis = Self.resolveTrellisCLI() else {
             return ActionResult(success: false, action: .interruptWorker, exitCode: 127, message: "trellis CLI not found in PATH")
         }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
         return await Self.runProcess(
             action: .interruptWorker,
             executable: trellis,
             arguments: ["channel", "interrupt", channel, worker],
             cwd: projectPath,
-            environment: Self.augmentedEnvironment(),
+            environment: Self.augmentedEnvironment(prependingDir: binDir),
             timeoutSeconds: 15.0
         )
     }
@@ -230,12 +463,13 @@ public struct TaskActionRunner: Sendable {
         guard let trellis = Self.resolveTrellisCLI() else {
             return ActionResult(success: false, action: .killWorker, exitCode: 127, message: "trellis CLI not found in PATH")
         }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
         return await Self.runProcess(
             action: .killWorker,
             executable: trellis,
             arguments: ["channel", "kill", channel, worker],
             cwd: projectPath,
-            environment: Self.augmentedEnvironment(),
+            environment: Self.augmentedEnvironment(prependingDir: binDir),
             timeoutSeconds: 15.0
         )
     }

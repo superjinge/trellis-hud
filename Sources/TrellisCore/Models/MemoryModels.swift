@@ -2,6 +2,35 @@ import Foundation
 
 // MARK: - Spec Documents (3-level monorepo + path globs)
 
+public enum SpecBudgetStatus: String, Sendable, Codable, Equatable, Hashable {
+    case ok
+    /// Exceeds the recommended soft character ceiling (default 9,400 chars from `spec_injection.max_spec_chars`).
+    case softOversized
+    /// Exceeds the hard sub-agent byte ceiling (default 32,768 bytes from `context_injection.max_file_bytes`).
+    case oversized
+}
+
+public struct SpecBudgetLimits: Sendable, Codable, Equatable, Hashable {
+    public static let defaultHardMaxBytes = 32_768
+    public static let defaultSoftMaxChars = 9_400
+
+    public var hardMaxBytes: Int
+    public var softMaxChars: Int
+
+    public init(
+        hardMaxBytes: Int = defaultHardMaxBytes,
+        softMaxChars: Int = defaultSoftMaxChars
+    ) {
+        self.hardMaxBytes = max(0, hardMaxBytes)
+        let clampedSoft = max(0, softMaxChars)
+        if self.hardMaxBytes > 0 && clampedSoft > self.hardMaxBytes {
+            self.softMaxChars = self.hardMaxBytes
+        } else {
+            self.softMaxChars = clampedSoft
+        }
+    }
+}
+
 public struct SpecDocument: Sendable, Codable, Equatable, Identifiable, Hashable {
     public var id: String { relativePath }
     /// Path relative to project root (e.g. `.trellis/spec/cli/backend/auth.md`).
@@ -12,11 +41,23 @@ public struct SpecDocument: Sendable, Codable, Equatable, Identifiable, Hashable
     public var packageName: String?
     public var layer: String?
     public var lineCount: Int
+    public var byteSize: Int
+    public var charCount: Int
+    public var budgetStatus: SpecBudgetStatus
+    public var hardMaxBytes: Int
+    public var softMaxChars: Int
     public var isEmptyTemplate: Bool
     public var pathGlobs: [String]
     public var matchedModifiedFiles: [String]
     public var referencedByTaskCount: Int
     public var content: String
+
+    public var formattedSize: String {
+        if byteSize >= 1024 {
+            return String(format: "%.1f KB", Double(byteSize) / 1024.0)
+        }
+        return "\(byteSize) B"
+    }
 
     public init(
         relativePath: String,
@@ -26,6 +67,11 @@ public struct SpecDocument: Sendable, Codable, Equatable, Identifiable, Hashable
         packageName: String? = nil,
         layer: String? = nil,
         lineCount: Int = 0,
+        byteSize: Int = 0,
+        charCount: Int = 0,
+        budgetStatus: SpecBudgetStatus = .ok,
+        hardMaxBytes: Int = SpecBudgetLimits.defaultHardMaxBytes,
+        softMaxChars: Int = SpecBudgetLimits.defaultSoftMaxChars,
         isEmptyTemplate: Bool = false,
         pathGlobs: [String] = [],
         matchedModifiedFiles: [String] = [],
@@ -39,6 +85,11 @@ public struct SpecDocument: Sendable, Codable, Equatable, Identifiable, Hashable
         self.packageName = packageName
         self.layer = layer
         self.lineCount = lineCount
+        self.byteSize = byteSize
+        self.charCount = charCount
+        self.budgetStatus = budgetStatus
+        self.hardMaxBytes = hardMaxBytes
+        self.softMaxChars = softMaxChars
         self.isEmptyTemplate = isEmptyTemplate
         self.pathGlobs = pathGlobs
         self.matchedModifiedFiles = matchedModifiedFiles
@@ -226,10 +277,54 @@ public struct MemorySessionItem: Sendable, Codable, Equatable, Identifiable, Has
 
 // MARK: - Task / Worker Action Result
 
+public enum TrellisUpdateMode: String, Sendable, Codable, Equatable, Hashable {
+    case dryRunDiff
+    case safeSkip
+    case safeCreateNew
+}
+
+public enum BatchProjectUpdateState: String, Sendable, Codable, Equatable, Hashable {
+    case pending
+    case running
+    case succeededClean
+    case succeededWithNewFiles
+    case failed
+}
+
+public struct BatchProjectUpdateItem: Sendable, Codable, Equatable, Identifiable, Hashable {
+    public var id: String { projectPath }
+    public var projectName: String
+    public var projectPath: String
+    public var fromVersion: String?
+    public var state: BatchProjectUpdateState
+    public var conflictPaths: [String]
+    public var result: ActionResult?
+
+    public init(
+        projectName: String,
+        projectPath: String,
+        fromVersion: String? = nil,
+        state: BatchProjectUpdateState = .pending,
+        conflictPaths: [String] = [],
+        result: ActionResult? = nil
+    ) {
+        self.projectName = projectName
+        self.projectPath = projectPath
+        self.fromVersion = fromVersion
+        self.state = state
+        self.conflictPaths = conflictPaths
+        self.result = result
+    }
+}
+
 public enum ActionKind: String, Sendable, Codable, Equatable, Hashable {
     case validate
     case start
     case archive
+    case specCheck
+    case trellisUpdateDryRun
+    case trellisUpdateSafe
+    case trellisUpdateCreateNew
     case interruptWorker
     case killWorker
     case custom

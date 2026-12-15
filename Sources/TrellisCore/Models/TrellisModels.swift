@@ -76,19 +76,121 @@ public struct ProjectInfo: Sendable, Codable, Equatable, Identifiable, Hashable 
     public var activeTaskCount: Int
     public var archivedTaskCount: Int
     public var lastActivity: Date?
+    public var trellisVersion: String?
 
     public init(
         name: String,
         path: String,
         activeTaskCount: Int = 0,
         archivedTaskCount: Int = 0,
-        lastActivity: Date? = nil
+        lastActivity: Date? = nil,
+        trellisVersion: String? = nil
     ) {
         self.name = name
         self.path = path
         self.activeTaskCount = activeTaskCount
         self.archivedTaskCount = archivedTaskCount
         self.lastActivity = lastActivity
+        self.trellisVersion = trellisVersion
+    }
+}
+
+/// Pure version drift comparison between a project's `.trellis/.version` and the installed global `trellis` CLI.
+public enum TrellisVersionDrift: String, Sendable, Codable, Equatable, Hashable {
+    case upToDate
+    case outdated
+    case ahead
+    case differentChannel
+    case unknown
+}
+
+public enum TrellisVersionComparator: Sendable {
+    public static func compare(projectVersion: String?, cliVersion: String?) -> TrellisVersionDrift {
+        guard let rawProject = projectVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let rawCLI = cliVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawProject.isEmpty, !rawCLI.isEmpty,
+              rawProject.lowercased() != "unknown" else {
+            return .unknown
+        }
+        if rawProject == rawCLI {
+            return .upToDate
+        }
+        guard let p = parse(rawProject), let c = parse(rawCLI) else {
+            return .differentChannel
+        }
+        if p.core != c.core {
+            return compareTuples(p.core, c.core) < 0 ? .outdated : .ahead
+        }
+        switch (p.prerelease, c.prerelease) {
+        case (nil, nil):
+            return .upToDate
+        case (nil, .some):
+            return .ahead
+        case (.some, nil):
+            return .outdated
+        case (.some(let lp), .some(let rc)):
+            let cmp = comparePrerelease(lp, rc)
+            if cmp < 0 { return .outdated }
+            if cmp > 0 { return .ahead }
+            return .differentChannel
+        }
+    }
+
+    /// Extracts the final version token from `trellis --version` output (ignoring update banners).
+    public static func extractVersion(from cliOutput: String) -> String? {
+        let lines = cliOutput
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let pattern = #"^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$"#
+        for line in lines.reversed() {
+            if line.range(of: pattern, options: .regularExpression) != nil {
+                return line
+            }
+        }
+        return nil
+    }
+
+    private struct ParsedVersion {
+        let core: (Int, Int, Int)
+        let prerelease: String?
+    }
+
+    private static func parse(_ raw: String) -> ParsedVersion? {
+        let trimmed = raw.hasPrefix("v") || raw.hasPrefix("V") ? String(raw.dropFirst()) : raw
+        let parts = trimmed.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let coreTokens = parts[0].split(separator: ".").compactMap { Int($0) }
+        guard coreTokens.count >= 2, coreTokens.count <= 3 else { return nil }
+        let major = coreTokens[0]
+        let minor = coreTokens[1]
+        let patch = coreTokens.count >= 3 ? coreTokens[2] : 0
+        let pre = parts.count > 1 && !parts[1].isEmpty ? String(parts[1]) : nil
+        return ParsedVersion(core: (major, minor, patch), prerelease: pre)
+    }
+
+    private static func compareTuples(_ lhs: (Int, Int, Int), _ rhs: (Int, Int, Int)) -> Int {
+        if lhs.0 != rhs.0 { return lhs.0 < rhs.0 ? -1 : 1 }
+        if lhs.1 != rhs.1 { return lhs.1 < rhs.1 ? -1 : 1 }
+        if lhs.2 != rhs.2 { return lhs.2 < rhs.2 ? -1 : 1 }
+        return 0
+    }
+
+    private static func comparePrerelease(_ lhs: String, _ rhs: String) -> Int {
+        let lParts = lhs.split(separator: ".").map(String.init)
+        let rParts = rhs.split(separator: ".").map(String.init)
+        for i in 0..<min(lParts.count, rParts.count) {
+            let l = lParts[i]
+            let r = rParts[i]
+            if l == r { continue }
+            if let li = Int(l), let ri = Int(r) {
+                return li < ri ? -1 : 1
+            }
+            return l < r ? -1 : 1
+        }
+        if lParts.count != rParts.count {
+            return lParts.count < rParts.count ? -1 : 1
+        }
+        return 0
     }
 }
 

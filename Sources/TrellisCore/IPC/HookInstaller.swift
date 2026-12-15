@@ -326,7 +326,11 @@ public struct HookInstaller: Sendable {
     }
 
     /// Antigravity global `~/.gemini/config/hooks.json` uses top-level named groups:
-    /// `{ "trellis-hud": { "enabled": true, "SessionStart": [...], "PreInvocation": [...], "PreToolUse": [...], "PostToolUse": [...], "Stop": [...] } }`.
+    /// `{ "trellis-hud": { "enabled": true, "SessionStart": [...], "PreInvocation": [...], "PostToolUse": [...], "Stop": [...] } }`.
+    ///
+    /// Deliberately omits `PreToolUse`: Antigravity `PreToolUse` is a permission gate whose required `decision`
+    /// has no neutral passthrough (`allow` would bypass host approval policies; `ask` forces prompts on `*`).
+    /// `PostToolUse` already delivers full `toolCall` metadata with passive `{}` responses.
     public static func mergeAntigravityHooks(
         root: [String: Any],
         command: String,
@@ -355,12 +359,6 @@ public struct HookInstaller: Sendable {
             "enabled": true,
             "SessionStart": [cmdEntry(for: "SessionStart")],
             "PreInvocation": [cmdEntry(for: "PreInvocation")],
-            "PreToolUse": [
-                [
-                    "matcher": "*",
-                    "hooks": [cmdEntry(for: "PreToolUse")],
-                ],
-            ],
             "PostToolUse": [
                 [
                     "matcher": "*",

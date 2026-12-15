@@ -95,14 +95,29 @@ public enum ProjectScanner: Sendable {
         let archivedCount = countArchivedTasks(projectPath: normalized)
         let lastActivity = active.map(\.mtime).max()
         let name = URL(fileURLWithPath: normalized).lastPathComponent
+        let version = readTrellisVersion(projectPath: normalized)
 
         return ProjectInfo(
             name: name,
             path: normalized,
             activeTaskCount: active.count,
             archivedTaskCount: archivedCount,
-            lastActivity: lastActivity == .distantPast ? nil : lastActivity
+            lastActivity: lastActivity == .distantPast ? nil : lastActivity,
+            trellisVersion: version
         )
+    }
+
+    /// Reads `<projectPath>/.trellis/.version` if present and non-empty.
+    public static func readTrellisVersion(projectPath: String) -> String? {
+        let versionFile = (projectPath as NSString).appendingPathComponent(".trellis/.version")
+        guard let raw = try? String(contentsOfFile: versionFile, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = raw
+            .components(separatedBy: .newlines)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     // MARK: - Task Scanning

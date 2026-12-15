@@ -68,10 +68,60 @@ struct DocsSpecTabView: View {
             } else {
                 let filled = store.specs.filter { !$0.isEmptyTemplate }.count
                 let empty = store.specs.count - filled
+                let oversized = store.oversizedSpecCount
+                let softOversized = store.softOversizedSpecCount
                 HStack(spacing: 6) {
                     StatusPill(text: l10n.t("\(filled) filled", "\(filled) 已填写"), color: .green)
                     if empty > 0 {
                         StatusPill(text: l10n.t("\(empty) template", "\(empty) 空模板"), color: .orange)
+                    }
+                    if oversized > 0 {
+                        StatusPill(
+                            text: l10n.t("\(oversized) oversized", "\(oversized) 超硬上限"),
+                            color: .red,
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                    }
+                    if softOversized > 0 {
+                        StatusPill(
+                            text: l10n.t("\(softOversized) heavy", "\(softOversized) 超软上限"),
+                            color: .orange
+                        )
+                    }
+
+                    Button {
+                        store.runSpecCheck()
+                    } label: {
+                        if store.isRunningSpecCheck {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .frame(width: 44)
+                        } else {
+                            Label(l10n.t("Check", "体检"), systemImage: "stethoscope")
+                                .font(.system(size: 11))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isRunningSpecCheck || store.selectedProject == nil)
+                    .help(l10n.t(
+                        "Run task.py spec-check for sizes, broken links, orphans, and dead globs",
+                        "运行 task.py spec-check 检查体积预算、断链、孤儿文档与死 glob"
+                    ))
+
+                    if oversized > 0 || softOversized > 0 || store.specCheckResult != nil {
+                        Button {
+                            store.copySpecCleanupPrompt()
+                        } label: {
+                            Label(l10n.t("AI Cleanup", "清理提示"), systemImage: "doc.on.doc")
+                                .font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(l10n.t(
+                            "Copy a structured cleanup prompt with oversized specs to paste into your AI agent",
+                            "复制包含超标规范清单的清理提示词，直接粘贴给 AI 执行 P0/P1 瘦身"
+                        ))
                     }
                 }
             }
@@ -192,16 +242,22 @@ struct DocsSpecTabView: View {
                 )
                 .frame(maxHeight: .infinity)
             } else {
-                DraggableSplitView(
-                    storageKey: "trellisHud.specsSidebarWidth",
-                    defaultWidth: 220,
-                    minWidth: 170,
-                    maxWidth: 360,
-                    isSidebarCollapsed: $isSpecsSidebarCollapsed
-                ) {
-                    specTreeSidebar(l10n: l10n)
-                } detail: {
-                    specDetailPreview(l10n: l10n)
+                VStack(spacing: 0) {
+                    if let checkResult = store.specCheckResult {
+                        specCheckResultBanner(checkResult, l10n: l10n)
+                        Divider().opacity(0.55)
+                    }
+                    DraggableSplitView(
+                        storageKey: "trellisHud.specsSidebarWidth",
+                        defaultWidth: 220,
+                        minWidth: 170,
+                        maxWidth: 360,
+                        isSidebarCollapsed: $isSpecsSidebarCollapsed
+                    ) {
+                        specTreeSidebar(l10n: l10n)
+                    } detail: {
+                        specDetailPreview(l10n: l10n)
+                    }
                 }
             }
         }
@@ -318,6 +374,12 @@ struct DocsSpecTabView: View {
                         color: spec.isEmptyTemplate ? .orange : .green
                     )
                     StatusPill(text: "\(spec.lineCount)L", color: .secondary)
+                    StatusPill(
+                        text: spec.formattedSize,
+                        color: specBudgetColor(spec.budgetStatus),
+                        systemImage: spec.budgetStatus == .oversized ? "exclamationmark.triangle.fill" : nil
+                    )
+                    .help(specBudgetTooltip(spec, l10n: l10n))
 
                     if !spec.matchedModifiedFiles.isEmpty {
                         StatusPill(
@@ -441,6 +503,88 @@ struct DocsSpecTabView: View {
             }
         }
     }
+
+    private func specBudgetColor(_ status: SpecBudgetStatus) -> Color {
+        switch status {
+        case .oversized: return .red
+        case .softOversized: return .orange
+        case .ok: return .secondary
+        }
+    }
+
+    private func specBudgetTooltip(_ spec: SpecDocument, l10n: L10n) -> String {
+        switch spec.budgetStatus {
+        case .oversized:
+            return l10n.t(
+                "\(spec.byteSize) bytes (\(spec.charCount) chars) exceeds context_injection.max_file_bytes (\(spec.hardMaxBytes)B) — subagent injection will truncate.",
+                "\(spec.byteSize) 字节（\(spec.charCount) 字符）超过 context_injection.max_file_bytes（\(spec.hardMaxBytes)B），注入 subagent 时会被截断。"
+            )
+        case .softOversized:
+            return l10n.t(
+                "\(spec.charCount) chars exceeds recommended soft cap (\(spec.softMaxChars) chars) — consider splitting by sub-domain.",
+                "\(spec.charCount) 字符超过推荐软上限（\(spec.softMaxChars) 字符），建议按子域拆分或压缩。"
+            )
+        case .ok:
+            return l10n.t(
+                "\(spec.byteSize) bytes · \(spec.charCount) chars (within budget)",
+                "\(spec.byteSize) 字节 · \(spec.charCount) 字符（在预算内）"
+            )
+        }
+    }
+
+    private func specCheckResultBanner(_ result: ActionResult, l10n: L10n) -> some View {
+        let rawBody = [result.stdout, result.stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let displayBody = rawBody.isEmpty ? result.message : rawBody
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                StatusPill(
+                    text: result.success
+                        ? l10n.t("Spec Check Output", "Spec 体检结果")
+                        : l10n.t("Spec Check Failed", "Spec 体检失败"),
+                    color: result.success ? .blue : .red,
+                    systemImage: result.success ? "stethoscope" : "exclamationmark.triangle.fill"
+                )
+                Text("\(result.durationMs) ms")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    store.dismissSpecCheckResult()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            let lineCount = max(1, displayBody.components(separatedBy: .newlines).count)
+            let boxHeight = min(168.0, max(72.0, Double(lineCount) * 15.0 + 16.0))
+
+            ScrollView(.vertical) {
+                Text(displayBody)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(height: boxHeight)
+            .background(Color(nsColor: .textBackgroundColor).opacity(0.85), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+    }
 }
 
 // MARK: - 3-Level Monorepo Spec Tree Nodes
@@ -508,7 +652,7 @@ private struct SpecLayerNode: View {
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(spec.isEmptyTemplate ? Color.orange : Color.green)
+                                .fill(dotColor(for: spec))
                                 .frame(width: 6, height: 6)
 
                             Text(spec.name)
@@ -528,9 +672,15 @@ private struct SpecLayerNode: View {
                                     .background(Color.green.opacity(0.18), in: Capsule())
                             }
 
-                            Text("\(spec.lineCount)L")
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                            if spec.budgetStatus != .ok {
+                                Text(spec.formattedSize)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(spec.budgetStatus == .oversized ? Color.red : Color.orange)
+                            } else {
+                                Text("\(spec.lineCount)L")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 5)
@@ -556,5 +706,11 @@ private struct SpecLayerNode: View {
             }
             .contentShape(Rectangle())
         }
+    }
+
+    private func dotColor(for spec: SpecDocument) -> Color {
+        if spec.budgetStatus == .oversized { return .red }
+        if spec.budgetStatus == .softOversized || spec.isEmptyTemplate { return .orange }
+        return .green
     }
 }

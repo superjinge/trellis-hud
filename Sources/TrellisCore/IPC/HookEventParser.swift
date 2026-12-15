@@ -26,10 +26,11 @@ public struct HookOverrides: Sendable, Equatable {
 public enum HookResponsePolicy: Sendable {
     /// Returns the required stdout JSON payload for a hook invocation, or `nil` when stdout should stay empty.
     ///
-    /// - Antigravity 1.4.1+ / 2.0 treats `{}` on `PreToolUse` as a fail-closed deny with an empty reason.
-    ///   Emitting `{"decision":"ask"}` preserves the host's normal approval/sandbox policy without weakening it.
-    /// - Other Antigravity lifecycle events (`SessionStart`, `PreInvocation`, `PostInvocation`, `PostToolUse`, `Stop`)
+    /// - Passive Antigravity lifecycle events (`SessionStart`, `PreInvocation`, `PostInvocation`, `PostToolUse`, `Stop`)
     ///   and Cursor command hooks expect fail-open `{}`.
+    /// - HUD no longer installs Antigravity `PreToolUse` hooks (a monitoring HUD must never gate or auto-allow tools).
+    ///   If an older config still invokes `--event PreToolUse`, emit fail-safe `{"decision":"ask"}` rather than
+    ///   `{"decision":"allow"}` so host permission/sandbox policies are never bypassed.
     public static func stdoutResponse(agent: String?, eventName: String?) -> String? {
         guard let lowerAgent = agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !lowerAgent.isEmpty else {

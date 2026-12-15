@@ -37,6 +37,119 @@ public enum SpecAndGitAnalyzer: Sendable {
         return regex.firstMatch(in: normPath, options: [], range: range) != nil
     }
 
+    // MARK: - Project Config Spec Budget Limits
+
+    /// Reads `context_injection.max_file_bytes` and `spec_injection.max_spec_chars` directly from
+    /// `<projectPath>/.trellis/config.yaml` (single source of truth; no duplicate HUD settings).
+    public static func readSpecBudgetLimits(projectPath: String) -> SpecBudgetLimits {
+        let normalized = ConfigStore.normalizePath(projectPath)
+        let configPath = (normalized as NSString).appendingPathComponent(".trellis/config.yaml")
+        guard let content = try? String(contentsOfFile: configPath, encoding: .utf8) else {
+            return SpecBudgetLimits()
+        }
+
+        var hardMaxBytes = SpecBudgetLimits.defaultHardMaxBytes
+        var softMaxChars = SpecBudgetLimits.defaultSoftMaxChars
+        var currentSection: String?
+
+        for rawLine in content.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                continue
+            }
+            let isIndented = rawLine.hasPrefix(" ") || rawLine.hasPrefix("\t")
+            if !isIndented {
+                if let colonIdx = trimmed.firstIndex(of: ":") {
+                    let key = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+                    let rest = stripInlineYAMLComment(String(trimmed[trimmed.index(after: colonIdx)...]))
+                    currentSection = rest.isEmpty ? key : nil
+                } else {
+                    currentSection = nil
+                }
+                continue
+            }
+
+            guard let section = currentSection,
+                  let colonIdx = trimmed.firstIndex(of: ":") else {
+                continue
+            }
+            let key = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let rawVal = stripInlineYAMLComment(String(trimmed[trimmed.index(after: colonIdx)...]))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'"))
+            guard let parsed = Int(rawVal), parsed >= 0 else { continue }
+
+            if section == "context_injection" && key == "max_file_bytes" {
+                hardMaxBytes = parsed
+            } else if section == "spec_injection" && key == "max_spec_chars" {
+                softMaxChars = parsed
+            }
+        }
+
+        return SpecBudgetLimits(hardMaxBytes: hardMaxBytes, softMaxChars: softMaxChars)
+    }
+
+    /// Evaluates whether a spec exceeds hard byte or soft char budgets.
+    public static func evaluateBudgetStatus(
+        byteSize: Int,
+        charCount: Int,
+        limits: SpecBudgetLimits
+    ) -> SpecBudgetStatus {
+        if limits.hardMaxBytes > 0 && byteSize > limits.hardMaxBytes {
+            return .oversized
+        }
+        if limits.softMaxChars > 0 && charCount > limits.softMaxChars {
+            return .softOversized
+        }
+        return .ok
+    }
+
+    /// Builds a structured, ready-to-paste prompt asking an AI agent to clean up oversized or unhealthy specs.
+    public static func buildSpecCleanupPrompt(
+        specs: [SpecDocument],
+        projectName: String,
+        limits: SpecBudgetLimits = SpecBudgetLimits()
+    ) -> String {
+        let oversized = specs.filter { $0.budgetStatus == .oversized }.sorted { $0.byteSize > $1.byteSize }
+        let softOversized = specs.filter { $0.budgetStatus == .softOversized }.sorted { $0.charCount > $1.charCount }
+        var lines: [String] = [
+            "请帮我清理项目 \(projectName) 的 `.trellis/spec/` 规范文档：",
+            "1. 先运行 `python3 ./.trellis/scripts/task.py spec-check`（若旧版脚本暂不支持，则直接扫描 `.trellis/spec/` 的体积、孤儿文件、断链和 `paths:` 串台）。",
+            "2. 按 P0（超硬上限/断链/串台）与 P1（超软上限/去重瘦身）给出精简拆分方案，保留全部核心契约与避坑规则，去掉一次性任务流水账。",
+            "3. 建议单篇控制在 ≤ \(limits.softMaxChars > 0 ? limits.softMaxChars : 9000) 字符，严格低于 \(limits.hardMaxBytes > 0 ? limits.hardMaxBytes : 32768) 字节。",
+        ]
+        if !oversized.isEmpty {
+            lines.append("")
+            lines.append("当前已超硬上限（会触发 subagent 截断）：")
+            for spec in oversized.prefix(10) {
+                lines.append("- \(spec.relativePath) (\(spec.formattedSize) / \(spec.charCount) chars / \(spec.lineCount)L)")
+            }
+        }
+        if !softOversized.isEmpty {
+            lines.append("")
+            lines.append("当前已超软上限（建议拆分或压缩）：")
+            for spec in softOversized.prefix(12) {
+                lines.append("- \(spec.relativePath) (\(spec.charCount) chars / \(spec.formattedSize) / \(spec.lineCount)L)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func stripInlineYAMLComment(_ raw: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        for idx in raw.indices {
+            let ch = raw[idx]
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+            } else if ch == "\"" && !inSingle {
+                inDouble.toggle()
+            } else if ch == "#" && !inSingle && !inDouble {
+                return String(raw[..<idx]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return raw.trimmingCharacters(in: .whitespaces)
+    }
+
     // MARK: - Recursive Spec Scanning (2-level & 3-level Monorepo)
 
     /// Recursively scans `<projectPath>/.trellis/spec/**/*.md`, computes health/template status,
@@ -54,6 +167,8 @@ public enum SpecAndGitAnalyzer: Sendable {
         guard fm.fileExists(atPath: specRoot, isDirectory: &isDir), isDir.boolValue else {
             return []
         }
+
+        let budgetLimits = readSpecBudgetLimits(projectPath: normalizedProject)
 
         var refCounts: [String: Int] = [:]
         for rawRef in referencedSpecPaths {
@@ -116,6 +231,13 @@ public enum SpecAndGitAnalyzer: Sendable {
             }
 
             let (lineCount, isEmptyTemplate) = evaluateSpecHealth(content: content)
+            let byteSize = content.utf8.count
+            let charCount = content.count
+            let budgetStatus = evaluateBudgetStatus(
+                byteSize: byteSize,
+                charCount: charCount,
+                limits: budgetLimits
+            )
             let pathGlobs = MarkdownChecklistParser.extractFrontmatterPaths(markdown: content)
             let matched = pathGlobs.isEmpty
                 ? []
@@ -135,6 +257,11 @@ public enum SpecAndGitAnalyzer: Sendable {
                     packageName: packageName,
                     layer: layer,
                     lineCount: lineCount,
+                    byteSize: byteSize,
+                    charCount: charCount,
+                    budgetStatus: budgetStatus,
+                    hardMaxBytes: budgetLimits.hardMaxBytes,
+                    softMaxChars: budgetLimits.softMaxChars,
                     isEmptyTemplate: isEmptyTemplate,
                     pathGlobs: pathGlobs,
                     matchedModifiedFiles: matched,

@@ -10,12 +10,14 @@ import UserNotifications
 /// - Registers Carbon global hotkeys `⌘⌥T` (toggle workbench) and `⌘⌥M` (switch Notch ↔ Edge Pill)
 /// - Emits native `UNUserNotificationCenter` alerts when an agent requires attention (bundle-guarded)
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     private let store: HUDStore
     private var panelController: HUDPanelController?
     private var fsWatcher: FSEventsWatcher?
     private var socketServer: HUDUnixSocketServer?
     private var statusItem: NSStatusItem?
+    private var launchAtLoginMenuItem: NSMenuItem?
+    private var reopenObserver: NSObjectProtocol?
     private var stalePruneTimer: Timer?
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var hotKeyHandlerRef: EventHandlerRef?
@@ -48,20 +50,31 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         startFileWatcher()
         startSocketServer()
         registerGlobalHotKeys()
+        observeReopenNotifications()
         requestNotificationAuthorizationIfBundled()
         startStalePruneTimer()
 
+        store.syncLaunchAtLoginOnLaunch()
         store.refreshHookStatuses()
         store.refreshAll()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        if let reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(reopenObserver)
+            self.reopenObserver = nil
+        }
         stalePruneTimer?.invalidate()
         stalePruneTimer = nil
         panelController?.teardown()
         fsWatcher?.stop()
         socketServer?.stop()
         unregisterGlobalHotKeys()
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        store.expand()
+        return true
     }
 
     // MARK: Wiring
@@ -79,6 +92,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onLanguageChanged = { [weak self] _ in
             guard let self, self.statusItem != nil else { return }
             self.rebuildStatusMenu()
+        }
+
+        store.onLaunchAtLoginChanged = { [weak self] _ in
+            self?.updateLaunchAtLoginMenuItemState()
         }
 
         store.onWatchedPathsChanged = { [weak self] paths in
@@ -161,6 +178,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let item = statusItem else { return }
         let loc = store.l10n
         let menu = NSMenu()
+        menu.delegate = self
 
         let toggleItem = NSMenuItem(
             title: loc.t("Show / Hide Workbench", "显示 / 隐藏工作台"),
@@ -192,6 +210,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let launchItem = NSMenuItem(
+            title: loc.t("Launch at Login", "开机自动启动"),
+            action: #selector(menuToggleLaunchAtLogin),
+            keyEquivalent: ""
+        )
+        launchItem.target = self
+        self.launchAtLoginMenuItem = launchItem
+        updateLaunchAtLoginMenuItemState()
+        menu.addItem(launchItem)
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(
             title: loc.t("Quit Trellis HUD", "退出 Trellis HUD"),
             action: #selector(menuQuit),
@@ -203,10 +233,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         item.menu = menu
     }
 
+    private func updateLaunchAtLoginMenuItemState() {
+        guard let launchAtLoginMenuItem else { return }
+        launchAtLoginMenuItem.state = store.launchAtLogin ? .on : .off
+        launchAtLoginMenuItem.isEnabled = store.launchAtLoginStatus.isSupported && !store.isUpdatingLaunchAtLogin
+    }
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        updateLaunchAtLoginMenuItemState()
+        store.refreshLaunchAtLoginStatus()
+    }
+
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === launchAtLoginMenuItem {
+            menuItem.state = store.launchAtLogin ? .on : .off
+            return store.launchAtLoginStatus.isSupported && !store.isUpdatingLaunchAtLogin
+        }
+        return true
+    }
+
     private func removeStatusItem() {
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
             self.statusItem = nil
+            self.launchAtLoginMenuItem = nil
+        }
+    }
+
+    private func observeReopenNotifications() {
+        guard let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty else { return }
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: SingleInstanceGuard.reopenNotificationName,
+            object: bundleId,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.store.expand()
+            }
         }
     }
 
@@ -220,6 +283,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuRefresh() {
         store.refreshAll()
+    }
+
+    @objc private func menuToggleLaunchAtLogin() {
+        store.toggleLaunchAtLogin()
     }
 
     @objc private func menuQuit() {

@@ -29,6 +29,7 @@ public struct SettingsPopoverView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             store.refreshHookStatuses()
+            store.refreshLaunchAtLoginStatus()
         }
     }
 
@@ -72,9 +73,13 @@ public struct SettingsPopoverView: View {
             get: { store.autoFollowFocus },
             set: { store.setAutoFollowFocus($0) }
         )
+        let launchAtLoginBinding = Binding<Bool>(
+            get: { store.launchAtLogin },
+            set: { store.setLaunchAtLogin($0) }
+        )
 
         return VStack(alignment: .leading, spacing: 9) {
-            sectionTitle(l10n.t("Display & Language", "显示与语言"))
+            sectionTitle(l10n.t("General & Display", "通用与显示"))
 
             Picker(l10n.t("HUD Mode", "显示模式"), selection: modeBinding) {
                 Text(l10n.modeFullLabel(.notch)).tag(TrellisCore.PresentationMode.notch)
@@ -125,6 +130,40 @@ public struct SettingsPopoverView: View {
                 .font(.system(size: 11.5))
                 .toggleStyle(.switch)
                 .controlSize(.small)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle(l10n.t("Launch at Login", "开机自动启动"), isOn: launchAtLoginBinding)
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!store.launchAtLoginStatus.isSupported || store.isUpdatingLaunchAtLogin)
+
+                if !store.launchAtLoginStatus.isSupported {
+                    Text(l10n.t(
+                        "Available when running from the packaged TrellisHUD.app bundle.",
+                        "仅在打包后的 TrellisHUD.app 中可用。"
+                    ))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else if store.launchAtLoginStatus.isDisabledBySystem {
+                    Text(l10n.t(
+                        "Disabled in macOS System Settings → General → Login Items.",
+                        "已在 macOS「系统设置 → 通用 → 登录项与扩展」中被关闭。"
+                    ))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else if store.launchAtLoginStatus.needsRelocationWarning {
+                    Text(l10n.t(
+                        "Move TrellisHUD.app into /Applications so macOS folder permissions won't block login startup.",
+                        "建议将 TrellisHUD.app 移入 /Applications 目录，避免开机自启受目录权限限制。"
+                    ))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 

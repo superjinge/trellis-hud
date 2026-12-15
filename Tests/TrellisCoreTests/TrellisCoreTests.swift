@@ -971,16 +971,21 @@ public enum TrellisCoreTestRunner {
             "Missing hookEventName with toolCall must infer PreToolUse"
         )
 
-        // Antigravity merged hooks must pass explicit --event flags
+        // Antigravity merged hooks must omit PreToolUse (a monitoring HUD must never gate or auto-allow tools)
+        // and pass explicit --event flags on passive observer hooks.
         let agyHooks = try HookInstaller.mergeAntigravityHooks(
             root: [:],
             command: "'/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook' hook --agent antigravity",
             uninstall: false
         )
         let agyGroup = agyHooks["trellis-hud"] as? [String: Any]
-        let agyPreToolGroups = agyGroup?["PreToolUse"] as? [[String: Any]]
-        let agyPreToolCmd = ((agyPreToolGroups?.first?["hooks"] as? [[String: Any]])?.first?["command"] as? String) ?? ""
-        try expect(agyPreToolCmd.contains("--event PreToolUse"), "Antigravity PreToolUse command must include --event PreToolUse")
+        try expect(
+            agyGroup?["PreToolUse"] == nil,
+            "Antigravity HUD hooks must NOT register PreToolUse"
+        )
+        let agyPostToolGroups = agyGroup?["PostToolUse"] as? [[String: Any]]
+        let agyPostToolCmd = ((agyPostToolGroups?.first?["hooks"] as? [[String: Any]])?.first?["command"] as? String) ?? ""
+        try expect(agyPostToolCmd.contains("--event PostToolUse"), "Antigravity PostToolUse command must include --event PostToolUse")
 
         // Standard hook merge must not attach wildcard hook into a narrow matcher group and must upgrade later groups
         let narrowPlusLegacy: [String: Any] = [
@@ -1116,6 +1121,179 @@ public enum TrellisCoreTestRunner {
         try expect(latestOne.count == 1 && latestOne[0].snippet == "好的，我来检查。", "maxTurns must retain the most recent turn")
     }
 
+    public static func testLaunchAtLoginManagerWriteReadAndDisablePlist() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-hud-login-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let home = tmp.appendingPathComponent("home", isDirectory: true)
+        let launchAgents = home.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let appBundle = home.appendingPathComponent("Applications/TrellisHUD.app", isDirectory: true)
+        let execURL = appBundle.appendingPathComponent("Contents/MacOS/TrellisHUD", isDirectory: false)
+        try fm.createDirectory(at: execURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+
+        final class FlagBox: @unchecked Sendable {
+            var enabledLabel: String?
+        }
+        let spy = FlagBox()
+
+        let manager = LaunchAtLoginManager(
+            bundleIdentifier: "com.superjinge.trellis-hud",
+            bundlePath: appBundle.path,
+            executablePath: execURL.path,
+            launchAgentsDirectory: launchAgents,
+            homeDirectoryPath: home.path,
+            enableLaunchdOverride: { label in spy.enabledLabel = label },
+            queryLaunchdDisabledState: { _ in false }
+        )
+
+        let initial = manager.currentStatus()
+        try expect(initial.isSupported == true, "Expected packaged app to support launch at login")
+        try expect(initial.isEnabled == false, "Expected launch at login disabled initially")
+        try expect(initial.isInApplicationsFolder == true, "Expected ~/Applications app to be recognized as in Applications")
+        try expect(initial.needsRelocationWarning == false, "Expected no relocation warning in Applications")
+
+        let enabled = try manager.setEnabled(true)
+        try expect(enabled.isEnabled == true, "Expected launch at login enabled after setEnabled(true)")
+        try expect(spy.enabledLabel == "com.superjinge.trellis-hud", "Expected launchctl enable override to be called")
+        try expect(enabled.registeredExecutablePath == execURL.standardizedFileURL.path, "Expected registered executable path to match")
+
+        guard let plistURL = manager.plistURL else {
+            throw Failure(message: "Missing plistURL")
+        }
+        let plistData = try Data(contentsOf: plistURL)
+        let raw = try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)
+        guard let dict = raw as? [String: Any] else {
+            throw Failure(message: "LaunchAgent plist did not decode to dictionary")
+        }
+        try expect((dict["Label"] as? String) == "com.superjinge.trellis-hud", "Expected Label key")
+        try expect((dict["AssociatedBundleIdentifiers"] as? String) == "com.superjinge.trellis-hud", "Expected AssociatedBundleIdentifiers key")
+        try expect((dict["Program"] as? String) == execURL.standardizedFileURL.path, "Expected Program key")
+        try expect((dict["RunAtLoad"] as? Bool) == true, "Expected RunAtLoad = true")
+        try expect((dict["LimitLoadToSessionType"] as? String) == "Aqua", "Expected Aqua session type")
+        try expect((dict["ProcessType"] as? String) == "Interactive", "Expected Interactive process type")
+
+        let disabled = try manager.setEnabled(false)
+        try expect(disabled.isEnabled == false, "Expected launch at login disabled after setEnabled(false)")
+        try expect(!fm.fileExists(atPath: plistURL.path), "Expected plist to be removed on disable")
+    }
+
+    public static func testLaunchAtLoginManagerGuardsRawBinaryAndSyncsMovedApp() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-hud-login-sync-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let home = tmp.appendingPathComponent("home", isDirectory: true)
+        let launchAgents = home.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+
+        // 1. Raw executable must not be supported
+        let rawManager = LaunchAtLoginManager(
+            bundleIdentifier: nil,
+            bundlePath: tmp.appendingPathComponent("TrellisHUD").path,
+            executablePath: tmp.appendingPathComponent("TrellisHUD").path,
+            launchAgentsDirectory: launchAgents,
+            homeDirectoryPath: home.path
+        )
+        try expect(rawManager.isSupported == false, "Raw binary should not support launch at login")
+        var threwNotBundled = false
+        do {
+            _ = try rawManager.setEnabled(true)
+        } catch LaunchAtLoginError.notBundledApp {
+            threwNotBundled = true
+        }
+        try expect(threwNotBundled, "Expected LaunchAtLoginError.notBundledApp for raw binary")
+
+        // 2. Dev copy outside Applications warns about relocation
+        let devBundle = home.appendingPathComponent("Documents/build/TrellisHUD.app", isDirectory: true)
+        let devExec = devBundle.appendingPathComponent("Contents/MacOS/TrellisHUD", isDirectory: false)
+        try fm.createDirectory(at: devExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: devExec)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: devExec.path)
+
+        let devManager = LaunchAtLoginManager(
+            bundleIdentifier: "com.superjinge.trellis-hud",
+            bundlePath: devBundle.path,
+            executablePath: devExec.path,
+            launchAgentsDirectory: launchAgents,
+            homeDirectoryPath: home.path
+        )
+        let devEnabled = try devManager.setEnabled(true)
+        try expect(devEnabled.needsRelocationWarning == true, "Expected relocation warning outside Applications")
+
+        // 3. Launching installed ~/Applications copy automatically upgrades the plist path
+        let appsBundle = home.appendingPathComponent("Applications/TrellisHUD.app", isDirectory: true)
+        let appsExec = appsBundle.appendingPathComponent("Contents/MacOS/TrellisHUD", isDirectory: false)
+        try fm.createDirectory(at: appsExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: appsExec)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appsExec.path)
+
+        let appsManager = LaunchAtLoginManager(
+            bundleIdentifier: "com.superjinge.trellis-hud",
+            bundlePath: appsBundle.path,
+            executablePath: appsExec.path,
+            launchAgentsDirectory: launchAgents,
+            homeDirectoryPath: home.path
+        )
+        let syncedApps = appsManager.syncExistingAgentIfNeeded()
+        try expect(syncedApps.registeredExecutablePath == appsExec.standardizedFileURL.path, "Expected Applications copy to upgrade plist path")
+        try expect(syncedApps.needsRelocationWarning == false, "Expected no relocation warning after sync to Applications")
+
+        // 4. Subsequent dev build launch must NOT overwrite valid Applications registration
+        let devSynced = devManager.syncExistingAgentIfNeeded()
+        try expect(devSynced.registeredExecutablePath == appsExec.standardizedFileURL.path, "Dev copy must not clobber valid Applications registration")
+
+        // 5. If Applications binary disappears, syncing repairs the broken plist path
+        try fm.removeItem(at: appsExec)
+        let repaired = devManager.syncExistingAgentIfNeeded()
+        try expect(repaired.registeredExecutablePath == devExec.standardizedFileURL.path, "Missing registered binary should be repaired on sync")
+    }
+
+    public static func testLaunchAtLoginManagerParsesLaunchctlDisabledState() throws {
+        let sample = """
+        disabled services = {
+            "com.superjinge.trellis-hud.helper" => disabled
+            "com.superjinge.trellis-hud" => disabled
+            "com.example.other" => enabled
+        }
+        """
+        try expect(
+            LaunchAtLoginManager.parseLaunchctlDisabledState(output: sample, label: "com.superjinge.trellis-hud") == true,
+            "Expected exact label disabled match"
+        )
+        try expect(
+            LaunchAtLoginManager.parseLaunchctlDisabledState(output: sample, label: "com.example.other") == false,
+            "Expected enabled match"
+        )
+        try expect(
+            LaunchAtLoginManager.parseLaunchctlDisabledState(output: sample, label: "com.superjinge.trellis") == nil,
+            "Prefix must not match distinct label"
+        )
+
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-hud-login-disabled-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let launchAgents = tmp.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let appBundle = tmp.appendingPathComponent("Applications/TrellisHUD.app", isDirectory: true)
+        let execURL = appBundle.appendingPathComponent("Contents/MacOS/TrellisHUD", isDirectory: false)
+        try fm.createDirectory(at: execURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+
+        let manager = LaunchAtLoginManager(
+            bundleIdentifier: "com.superjinge.trellis-hud",
+            bundlePath: appBundle.path,
+            executablePath: execURL.path,
+            launchAgentsDirectory: launchAgents,
+            homeDirectoryPath: tmp.path,
+            queryLaunchdDisabledState: { _ in true }
+        )
+        let status = try manager.setEnabled(true)
+        try expect(status.isDisabledBySystem == true, "Expected isDisabledBySystem = true when launchd reports disabled")
+        try expect(status.isEnabled == false, "Expected isEnabled = false when blocked by System Settings override")
+    }
+
     public static func runAll() throws {
         try testTaskRecordDecodesCanonicalAndLegacySubtasks()
         try testAppLanguageConfigTolerantDecode()
@@ -1144,6 +1322,142 @@ public enum TrellisCoreTestRunner {
         try testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps()
         try testAntigravityHookInstallerPathAndPayloadParsing()
         try testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript()
+        try testLaunchAtLoginManagerWriteReadAndDisablePlist()
+        try testLaunchAtLoginManagerGuardsRawBinaryAndSyncsMovedApp()
+        try testLaunchAtLoginManagerParsesLaunchctlDisabledState()
+        try testSpecBudgetLimitsAndOversizedEvaluation()
+        try testTrellisVersionDriftComparisonAndBannerExtraction()
+    }
+
+    public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-spec-budget-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let specDir = tmp.appendingPathComponent(".trellis/spec/backend", isDirectory: true)
+        try FileManager.default.createDirectory(at: specDir, withIntermediateDirectories: true)
+
+        try """
+        context_injection:
+          max_file_bytes: 500 # hard cap
+        spec_injection:
+          max_spec_chars: 200
+        """.write(
+            to: tmp.appendingPathComponent(".trellis/config.yaml"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let limits = SpecAndGitAnalyzer.readSpecBudgetLimits(projectPath: tmp.path)
+        try expect(limits.hardMaxBytes == 500, "Expected hardMaxBytes=500, got \(limits.hardMaxBytes)")
+        try expect(limits.softMaxChars == 200, "Expected softMaxChars=200, got \(limits.softMaxChars)")
+
+        try ("# Small\n" + String(repeating: "a", count: 80)).write(
+            to: specDir.appendingPathComponent("small.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try ("# Soft\n" + String(repeating: "b", count: 240)).write(
+            to: specDir.appendingPathComponent("soft.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try ("# Huge\n" + String(repeating: "c", count: 550)).write(
+            to: specDir.appendingPathComponent("huge.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let specs = SpecAndGitAnalyzer.scanSpecs(projectPath: tmp.path)
+        let byName = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
+        try expect(byName["small"]?.budgetStatus == .ok, "small.md must be ok")
+        try expect(byName["soft"]?.budgetStatus == .softOversized, "soft.md must be softOversized")
+        try expect(byName["huge"]?.budgetStatus == .oversized, "huge.md must be oversized")
+        try expect((byName["huge"]?.byteSize ?? 0) > 500, "huge.md must record UTF-8 byteSize")
+
+        let prompt = SpecAndGitAnalyzer.buildSpecCleanupPrompt(specs: specs, projectName: "demo", limits: limits)
+        try expect(prompt.contains(".trellis/spec/backend/huge.md"), "Cleanup prompt must list oversized spec")
+        try expect(prompt.contains(".trellis/spec/backend/soft.md"), "Cleanup prompt must list soft-oversized spec")
+    }
+
+    public static func testTrellisVersionDriftComparisonAndBannerExtraction() throws {
+        let bannerOutput = """
+        ⚠️  Trellis update available: 0.6.14 → 0.7.1-personal.4
+           Run: trellis update
+
+        0.7.1-personal.4
+        """
+        try expect(
+            TrellisVersionComparator.extractVersion(from: bannerOutput) == "0.7.1-personal.4",
+            "Must extract final semver token ignoring update banner"
+        )
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "0.6.14", cliVersion: "0.7.1-personal.4") == .outdated,
+            "0.6.14 vs 0.7.1-personal.4 must be outdated"
+        )
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "0.7.1-personal.4", cliVersion: "0.7.1-personal.4") == .upToDate,
+            "Identical versions must be upToDate"
+        )
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "0.7.1-personal.3", cliVersion: "0.7.1-personal.4") == .outdated,
+            "Prerelease 3 vs 4 must be outdated"
+        )
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "0.8.0", cliVersion: "0.7.1-personal.4") == .ahead,
+            "Newer workspace version must be ahead"
+        )
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-ver-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(
+            at: tmp.appendingPathComponent(".trellis/tasks", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try "0.6.14\n".write(
+            to: tmp.appendingPathComponent(".trellis/.version"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let info = ProjectScanner.scanProjectInfo(projectPath: tmp.path)
+        try expect(info.trellisVersion == "0.6.14", "ProjectInfo must read .trellis/.version")
+
+        let dryRunOutput = """
+          Modified by you (need your decision):
+            ? .trellis/config.yaml
+            ? AGENTS.md
+          ✓ Created: .cursor/skills/trellis-update-spec/SKILL.md.new
+        """
+        let conflicts = TaskActionRunner.extractConflictPaths(from: dryRunOutput)
+        try expect(
+            conflicts == [".trellis/config.yaml", "AGENTS.md", ".cursor/skills/trellis-update-spec/SKILL.md"],
+            "Must extract both `?` and `✓ Created: *.new` conflict paths, got \(conflicts)"
+        )
+        let mergePrompt = TaskActionRunner.buildMergeNewFilesPrompt(projectName: "his_v5", conflictPaths: conflicts)
+        try expect(mergePrompt.contains("`.trellis/config.yaml` ↔ `.trellis/config.yaml.new`"), "Merge prompt must pair original and .new")
+        try expect(mergePrompt.contains("AGENTS.md.new"), "Merge prompt must include AGENTS.md.new")
+
+        let batchItems = [
+            BatchProjectUpdateItem(
+                projectName: "clean-repo",
+                projectPath: "/tmp/clean-repo",
+                fromVersion: "0.6.14",
+                state: .succeededClean,
+                conflictPaths: []
+            ),
+            BatchProjectUpdateItem(
+                projectName: "his_v5",
+                projectPath: "/tmp/his_v5",
+                fromVersion: "0.7.1-personal.4",
+                state: .succeededWithNewFiles,
+                conflictPaths: [".trellis/config.yaml", "AGENTS.md"]
+            ),
+        ]
+        let batchPrompt = TaskActionRunner.buildBatchMergeNewFilesPrompt(items: batchItems)
+        try expect(!batchPrompt.contains("clean-repo"), "Batch prompt should omit clean repos with zero .new files")
+        try expect(batchPrompt.contains("his_v5"), "Batch prompt must include repos with .new files")
+        try expect(batchPrompt.contains(".trellis/config.yaml.new"), "Batch prompt must include absolute .new path")
     }
 }
 
@@ -1254,5 +1568,25 @@ public enum TrellisCoreTestRunner {
 
 @Test func memoryReaderExtractsQuotedAntigravityCwdAndPiTranscript() throws {
     try TrellisCoreTestRunner.testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript()
+}
+
+@Test func launchAtLoginManagerWriteReadAndDisablePlist() throws {
+    try TrellisCoreTestRunner.testLaunchAtLoginManagerWriteReadAndDisablePlist()
+}
+
+@Test func launchAtLoginManagerGuardsRawBinaryAndSyncsMovedApp() throws {
+    try TrellisCoreTestRunner.testLaunchAtLoginManagerGuardsRawBinaryAndSyncsMovedApp()
+}
+
+@Test func launchAtLoginManagerParsesLaunchctlDisabledState() throws {
+    try TrellisCoreTestRunner.testLaunchAtLoginManagerParsesLaunchctlDisabledState()
+}
+
+@Test func specBudgetLimitsAndOversizedEvaluation() throws {
+    try TrellisCoreTestRunner.testSpecBudgetLimitsAndOversizedEvaluation()
+}
+
+@Test func trellisVersionDriftComparisonAndBannerExtraction() throws {
+    try TrellisCoreTestRunner.testTrellisVersionDriftComparisonAndBannerExtraction()
 }
 #endif
