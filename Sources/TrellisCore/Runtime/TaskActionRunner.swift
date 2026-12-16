@@ -117,44 +117,13 @@ public struct TaskActionRunner: Sendable {
     }
 
     public static func resolveTrellisCLI() -> String? {
-        let env = augmentedEnvironment()
-        let pathDirs = (env["PATH"] ?? "").split(separator: ":").map(String.init)
-        for dir in pathDirs {
-            let candidate = URL(fileURLWithPath: dir).appendingPathComponent("trellis").path
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let nvmDir = URL(fileURLWithPath: home).appendingPathComponent(".nvm/versions/node", isDirectory: true)
-        if let versions = try? FileManager.default.contentsOfDirectory(at: nvmDir, includingPropertiesForKeys: nil) {
-            for versionDir in versions.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
-                let candidate = versionDir.appendingPathComponent("bin/trellis").path
-                if FileManager.default.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
-            }
-        }
-        return nil
+        TrellisCLIResolver.resolveExecutable()
     }
 
     /// Resolves the installed global `trellis` CLI version cleanly by running `trellis --version` in `/tmp`
-    /// so outdated project banners never pollute the output.
-    public static func resolveInstalledTrellisVersion() -> String? {
-        guard let trellis = resolveTrellisCLI() else { return nil }
-        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
-        var env = augmentedEnvironment(prependingDir: binDir)
-        env["NO_COLOR"] = "1"
-        let result = SubprocessRunner.run(
-            executable: trellis,
-            arguments: ["--version"],
-            currentDirectory: "/tmp",
-            environment: env,
-            timeoutSeconds: 4.0
-        )
-        guard result.succeeded else { return nil }
-        let cleaned = stripANSI(result.stdout)
-        return TrellisVersionComparator.extractVersion(from: cleaned)
+    /// so outdated project banners never pollute the output. Cached via `TrellisCLIResolver` unless `forceRefresh` is true.
+    public static func resolveInstalledTrellisVersion(forceRefresh: Bool = false) -> String? {
+        TrellisCLIResolver.resolveInstalledVersion(forceRefresh: forceRefresh)
     }
 
     // MARK: - Task Actions
@@ -371,21 +340,64 @@ public struct TaskActionRunner: Sendable {
         )
     }
 
-    /// Extracts user-modified paths (`? <path>`) or created `.new` files (`✓ Created: <path>.new`)
-    /// from `trellis update` output.
-    public static func extractConflictPaths(from updateOutput: String) -> [String] {
+    /// Extracts only `.new` template copies actually written to disk (`✓ Created: <path>.new`)
+    /// by `trellis update --create-new`.
+    public static func extractCreatedNewFilePaths(from updateOutput: String) -> [String] {
         var seen = Set<String>()
         var paths: [String] = []
         for rawLine in updateOutput.components(separatedBy: .newlines) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            var candidate: String?
-            if trimmed.hasPrefix("✓ Created: ") {
-                let raw = String(trimmed.dropFirst("✓ Created: ".count)).trimmingCharacters(in: .whitespaces)
-                candidate = raw.hasSuffix(".new") ? String(raw.dropLast(4)) : raw
-            } else if trimmed.hasPrefix("? ") {
-                candidate = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("✓ Created: ") else { continue }
+            let raw = String(trimmed.dropFirst("✓ Created: ".count)).trimmingCharacters(in: .whitespaces)
+            guard raw.hasSuffix(".new") else { continue }
+            let path = String(raw.dropLast(4)).trimmingCharacters(in: .whitespaces)
+            if !path.isEmpty, seen.insert(path).inserted {
+                paths.append(path)
             }
-            if let path = candidate, !path.isEmpty, seen.insert(path).inserted {
+        }
+        return paths
+    }
+
+    /// Extracts user-modified template paths listed under the `Modified by you` preview section,
+    /// ignoring skipped deletion / legacy skill lines (`? ... (modified, skipped)` etc.).
+    public static func extractModifiedPreviewPaths(from updateOutput: String) -> [String] {
+        var seen = Set<String>()
+        var paths: [String] = []
+        var inModifiedSection = false
+        for rawLine in updateOutput.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                inModifiedSection = false
+                continue
+            }
+            if trimmed.hasPrefix("Modified by you") {
+                inModifiedSection = true
+                continue
+            }
+            guard inModifiedSection else { continue }
+            guard trimmed.hasPrefix("? ") else {
+                inModifiedSection = false
+                continue
+            }
+            let candidate = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            if candidate.isEmpty || candidate.contains(" (") || candidate.hasSuffix("/") {
+                continue
+            }
+            if seen.insert(candidate).inserted {
+                paths.append(candidate)
+            }
+        }
+        return paths
+    }
+
+    /// Extracts user-modified preview paths (`? <path>` under `Modified by you`) and created `.new` files
+    /// (`✓ Created: <path>.new`) from `trellis update` output.
+    /// Callers acting on `.new` files written to disk should prefer `extractCreatedNewFilePaths(from:)`.
+    public static func extractConflictPaths(from updateOutput: String) -> [String] {
+        var seen = Set<String>()
+        var paths: [String] = []
+        for path in extractModifiedPreviewPaths(from: updateOutput) + extractCreatedNewFilePaths(from: updateOutput) {
+            if seen.insert(path).inserted {
                 paths.append(path)
             }
         }

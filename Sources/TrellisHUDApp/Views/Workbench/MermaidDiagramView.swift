@@ -51,6 +51,7 @@ enum MermaidPage {
         <html>
         <head>
         <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none';">
         <style>
           html, body { margin: 0; padding: 0; background: #ffffff; }
           body { overflow: hidden; }
@@ -72,6 +73,8 @@ enum MermaidPage {
           return theme === "dark" ? "#1c1c1e" : "#ffffff";
         }
         window.trellisRender = async function (code, theme, token) {
+          const wrap = document.getElementById("wrap");
+          if (wrap) wrap.innerHTML = "";
           try {
             const safeTheme = theme === "dark" ? "dark" : "default";
             document.body.style.background = backgroundFor(safeTheme);
@@ -83,7 +86,7 @@ enum MermaidPage {
               flowchart: { useMaxWidth: false, htmlLabels: true }
             });
             const result = await mermaid.render("trellisDiagram" + token, code);
-            const wrap = document.getElementById("wrap");
+            if (!wrap) throw new Error("missing wrap");
             wrap.innerHTML = result.svg;
             const svg = wrap.querySelector("svg");
             if (!svg) throw new Error("no svg");
@@ -99,6 +102,7 @@ enum MermaidPage {
             svg.style.height = height + "px";
             post({ type: "size", width: width, height: height, token: token });
           } catch (err) {
+            if (wrap) wrap.innerHTML = "";
             const message = (err && (err.str || err.message)) || err;
             post({ type: "error", message: String(message), token: token });
           }
@@ -177,6 +181,10 @@ final class MermaidRenderService {
         var theme: String
     }
 
+    private static let maxDimensionPoints: CGFloat = 4096
+    private static let maxSnapshotPixels: Double = 16_000_000
+    private static let idleTeardownSeconds: Int = 300
+
     private var window: NSWindow?
     private var webView: WKWebView?
     private var booted = false
@@ -188,6 +196,9 @@ final class MermaidRenderService {
     private var renderToken = 0
     private var sizeContinuation: CheckedContinuation<CGSize, Error>?
     private var sizeTimeout: Task<Void, Never>?
+    private var snapshotContinuation: CheckedContinuation<NSImage, Error>?
+    private var snapshotTimeout: Task<Void, Never>?
+    private var idleTeardownTask: Task<Void, Never>?
 
     private init() {}
 
@@ -196,6 +207,8 @@ final class MermaidRenderService {
         if let cached = MermaidDiagramCache.image(source: source, theme: themeName) {
             return cached
         }
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         let key = MermaidDiagramCache.key(source: source, theme: themeName)
         return try await withCheckedThrowingContinuation { continuation in
             var waiters = inflight[key] ?? []
@@ -210,7 +223,13 @@ final class MermaidRenderService {
     }
 
     private func pump() {
-        guard !busy, !queue.isEmpty else { return }
+        guard !busy else { return }
+        guard !queue.isEmpty else {
+            scheduleIdleTeardown()
+            return
+        }
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         busy = true
         let job = queue.removeFirst()
         Task { @MainActor in
@@ -226,6 +245,16 @@ final class MermaidRenderService {
             } catch {
                 self.finish(key: job.key, result: .failure(error))
             }
+        }
+    }
+
+    private func scheduleIdleTeardown() {
+        guard webView != nil else { return }
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(Self.idleTeardownSeconds))
+            guard !Task.isCancelled, !self.busy, self.queue.isEmpty else { return }
+            self.destroyWindow()
         }
     }
 
@@ -273,6 +302,7 @@ final class MermaidRenderService {
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = controller
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 700), configuration: configuration)
+        webView.navigationDelegate = MessageBridge.shared
         webView.underPageBackgroundColor = .white
         webView.allowsMagnification = false
 
@@ -328,7 +358,9 @@ final class MermaidRenderService {
         applyChrome(theme: theme)
         let size = try await waitForDiagram(source: source, theme: theme, token: token)
         guard renderToken == token else { throw MermaidRenderError.failed("render cancelled") }
-        let pointSize = NSSize(width: size.width + 8, height: size.height + 8)
+        let clampedWidth = min(max(24, size.width + 8), Self.maxDimensionPoints)
+        let clampedHeight = min(max(24, size.height + 8), Self.maxDimensionPoints)
+        let pointSize = NSSize(width: clampedWidth, height: clampedHeight)
         window?.setContentSize(pointSize)
         webView?.frame = NSRect(origin: .zero, size: pointSize)
         applyChrome(theme: theme)
@@ -337,9 +369,6 @@ final class MermaidRenderService {
         guard renderToken == token, let webView else { throw MermaidRenderError.failed("renderer closed") }
         let image = try await snapshot(webView: webView, pointSize: pointSize)
         image.size = pointSize
-        Task { @MainActor in
-            _ = try? await webView.evaluateJavaScript("document.getElementById('wrap').innerHTML = ''")
-        }
         return image
     }
 
@@ -385,19 +414,60 @@ final class MermaidRenderService {
     }
 
     private func snapshot(webView: WKWebView, pointSize: NSSize) async throws -> NSImage {
-        try await withCheckedThrowingContinuation { continuation in
+        let area = max(1.0, Double(pointSize.width) * Double(pointSize.height))
+        let scale = min(2.0, sqrt(Self.maxSnapshotPixels / area))
+        let snapshotPixelWidth = max(24.0, (Double(pointSize.width) * scale).rounded())
+
+        return try await withCheckedThrowingContinuation { continuation in
+            self.snapshotContinuation = continuation
+            self.snapshotTimeout?.cancel()
+            self.snapshotTimeout = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(12))
+                guard !Task.isCancelled else { return }
+                self.finishSnapshot(.failure(MermaidRenderError.timedOut), invalidatePage: true)
+            }
+
             let config = WKSnapshotConfiguration()
             config.rect = NSRect(origin: .zero, size: pointSize)
-            config.snapshotWidth = NSNumber(value: Double(pointSize.width * 2))
+            config.snapshotWidth = NSNumber(value: snapshotPixelWidth)
             webView.takeSnapshot(with: config) { image, error in
                 Task { @MainActor in
                     if let image, image.size.width > 20, image.size.height > 20 {
-                        continuation.resume(returning: image)
+                        self.finishSnapshot(.success(image), invalidatePage: false)
                     } else {
-                        continuation.resume(throwing: MermaidRenderError.failed(error?.localizedDescription ?? "snapshot failed"))
+                        self.finishSnapshot(
+                            .failure(MermaidRenderError.failed(error?.localizedDescription ?? "snapshot failed")),
+                            invalidatePage: false
+                        )
                     }
                 }
             }
+        }
+    }
+
+    private func finishSnapshot(_ result: Result<NSImage, Error>, invalidatePage: Bool) {
+        guard let continuation = snapshotContinuation else { return }
+        snapshotContinuation = nil
+        snapshotTimeout?.cancel()
+        snapshotTimeout = nil
+        if invalidatePage {
+            renderToken += 1
+            destroyWindow()
+        }
+        continuation.resume(with: result)
+    }
+
+    fileprivate func handleWebContentProcessTerminated() {
+        renderToken += 1
+        let error = MermaidRenderError.failed("renderer process terminated")
+        if snapshotContinuation != nil {
+            finishSnapshot(.failure(error), invalidatePage: true)
+        } else if sizeContinuation != nil {
+            failSize(error, invalidatePage: true)
+        } else if bootContinuation != nil {
+            failBoot(error)
+        } else {
+            destroyWindow()
         }
     }
 
@@ -437,11 +507,16 @@ final class MermaidRenderService {
     }
 
     private func destroyWindow() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         bootTimeout?.cancel()
         bootTimeout = nil
         sizeTimeout?.cancel()
         sizeTimeout = nil
+        snapshotTimeout?.cancel()
+        snapshotTimeout = nil
         webView?.stopLoading()
+        webView?.navigationDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "trellis")
         window?.orderOut(nil)
         window?.close()
@@ -461,8 +536,10 @@ final class MermaidRenderService {
     }
 }
 
-/// WKScriptMessageHandler is nonisolated. This bridge hops onto the main actor before touching the service.
-private final class MessageBridge: NSObject, WKScriptMessageHandler {
+/// Bridges WKScriptMessageHandler and WKNavigationDelegate onto the main actor,
+/// blocking all external navigations and surfacing WebContent crashes for clean recovery.
+@MainActor
+private final class MessageBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     static let shared = MessageBridge()
     weak var owner: MermaidRenderService?
 
@@ -470,10 +547,21 @@ private final class MessageBridge: NSObject, WKScriptMessageHandler {
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        let payload = message.body
-        Task { @MainActor in
-            self.owner?.handle(payload)
-        }
+        owner?.handle(message.body)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        let urlString = navigationAction.request.url?.absoluteString
+        let isInitialBlankLoad = navigationAction.navigationType == .other
+            && (urlString == nil || urlString == "about:blank")
+        return isInitialBlankLoad ? .allow : .cancel
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        owner?.handleWebContentProcessTerminated()
     }
 }
 

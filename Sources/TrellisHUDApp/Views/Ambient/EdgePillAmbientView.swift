@@ -85,7 +85,7 @@ public struct EdgePillAmbientView: View {
             Button(loc.t("Snap Bottom Left", "吸附左下")) { store.setEdgeAnchor(.bottomLeft) }
             Button(loc.t("Snap Bottom Right", "吸附右下")) { store.setEdgeAnchor(.bottomRight) }
             Divider()
-            Button(loc.t("Refresh", "刷新")) { store.refreshAll() }
+            Button(loc.t("Refresh", "刷新")) { store.refreshAll(forceVersionProbe: true) }
         }
         .onAppear {
             syncBreathingAnimation()

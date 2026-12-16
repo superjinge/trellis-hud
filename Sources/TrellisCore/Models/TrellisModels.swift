@@ -132,7 +132,7 @@ public enum TrellisVersionComparator: Sendable {
             let cmp = comparePrerelease(lp, rc)
             if cmp < 0 { return .outdated }
             if cmp > 0 { return .ahead }
-            return .differentChannel
+            return .upToDate
         }
     }
 
@@ -142,7 +142,7 @@ public enum TrellisVersionComparator: Sendable {
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        let pattern = #"^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$"#
+        let pattern = #"^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"#
         for line in lines.reversed() {
             if line.range(of: pattern, options: .regularExpression) != nil {
                 return line
@@ -158,14 +158,32 @@ public enum TrellisVersionComparator: Sendable {
 
     private static func parse(_ raw: String) -> ParsedVersion? {
         let trimmed = raw.hasPrefix("v") || raw.hasPrefix("V") ? String(raw.dropFirst()) : raw
-        let parts = trimmed.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        let coreTokens = parts[0].split(separator: ".").compactMap { Int($0) }
-        guard coreTokens.count >= 2, coreTokens.count <= 3 else { return nil }
+        let withoutBuild = trimmed
+            .split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? trimmed
+        let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let rawCoreTokens = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard rawCoreTokens.count >= 2, rawCoreTokens.count <= 3 else { return nil }
+        var coreTokens: [Int] = []
+        coreTokens.reserveCapacity(rawCoreTokens.count)
+        for token in rawCoreTokens {
+            guard !token.isEmpty,
+                  token.allSatisfy(\.isASCII),
+                  token.allSatisfy(\.isNumber),
+                  let value = Int(token) else {
+                return nil
+            }
+            coreTokens.append(value)
+        }
         let major = coreTokens[0]
         let minor = coreTokens[1]
         let patch = coreTokens.count >= 3 ? coreTokens[2] : 0
-        let pre = parts.count > 1 && !parts[1].isEmpty ? String(parts[1]) : nil
-        return ParsedVersion(core: (major, minor, patch), prerelease: pre)
+        if parts.count > 1 {
+            guard !parts[1].isEmpty else { return nil }
+            return ParsedVersion(core: (major, minor, patch), prerelease: String(parts[1]))
+        }
+        return ParsedVersion(core: (major, minor, patch), prerelease: nil)
     }
 
     private static func compareTuples(_ lhs: (Int, Int, Int), _ rhs: (Int, Int, Int)) -> Int {

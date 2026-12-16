@@ -1327,6 +1327,7 @@ public enum TrellisCoreTestRunner {
         try testLaunchAtLoginManagerParsesLaunchctlDisabledState()
         try testSpecBudgetLimitsAndOversizedEvaluation()
         try testTrellisVersionDriftComparisonAndBannerExtraction()
+        try testCLIResolverSemVerSortAndStrictConflictExtraction()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {
@@ -1357,7 +1358,7 @@ public enum TrellisCoreTestRunner {
             atomically: true,
             encoding: .utf8
         )
-        try ("# Soft\n" + String(repeating: "b", count: 240)).write(
+        try ("---\nname: soft\n---\n\n# Soft\n" + String(repeating: "b", count: 240) + "\n").write(
             to: specDir.appendingPathComponent("soft.md"),
             atomically: true,
             encoding: .utf8
@@ -1372,12 +1373,27 @@ public enum TrellisCoreTestRunner {
         let byName = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
         try expect(byName["small"]?.budgetStatus == .ok, "small.md must be ok")
         try expect(byName["soft"]?.budgetStatus == .softOversized, "soft.md must be softOversized")
+        try expect(byName["soft"]?.lineCount == 6, "soft.md physical lineCount must include frontmatter & blank lines without trailing-LF off-by-one (got \(byName["soft"]?.lineCount ?? -1))")
         try expect(byName["huge"]?.budgetStatus == .oversized, "huge.md must be oversized")
         try expect((byName["huge"]?.byteSize ?? 0) > 500, "huge.md must record UTF-8 byteSize")
+
+        try expect(SpecAndGitAnalyzer.countPhysicalLines("") == 0, "Empty string has 0 lines")
+        try expect(SpecAndGitAnalyzer.countPhysicalLines("a") == 1, "Single line without LF has 1 line")
+        try expect(SpecAndGitAnalyzer.countPhysicalLines("a\n") == 1, "Single line with trailing LF has 1 line")
+        try expect(SpecAndGitAnalyzer.countPhysicalLines("a\r\nb\r\n") == 2, "CRLF lines match physical count")
+        try expect(
+            SpecDocument(relativePath: "a.md", absolutePath: "/a.md", name: "a", category: "c", charCount: 850).formattedCharCount == "850 ch",
+            "formattedCharCount below 1000 must show raw count"
+        )
+        try expect(
+            SpecDocument(relativePath: "b.md", absolutePath: "/b.md", name: "b", category: "c", charCount: 10277).formattedCharCount == "10.3k ch",
+            "formattedCharCount >= 1000 must format as k ch"
+        )
 
         let prompt = SpecAndGitAnalyzer.buildSpecCleanupPrompt(specs: specs, projectName: "demo", limits: limits)
         try expect(prompt.contains(".trellis/spec/backend/huge.md"), "Cleanup prompt must list oversized spec")
         try expect(prompt.contains(".trellis/spec/backend/soft.md"), "Cleanup prompt must list soft-oversized spec")
+        try expect(prompt.contains("/ 6L)"), "Cleanup prompt must report exact physical line count")
     }
 
     public static func testTrellisVersionDriftComparisonAndBannerExtraction() throws {
@@ -1458,6 +1474,72 @@ public enum TrellisCoreTestRunner {
         try expect(!batchPrompt.contains("clean-repo"), "Batch prompt should omit clean repos with zero .new files")
         try expect(batchPrompt.contains("his_v5"), "Batch prompt must include repos with .new files")
         try expect(batchPrompt.contains(".trellis/config.yaml.new"), "Batch prompt must include absolute .new path")
+    }
+
+    public static func testCLIResolverSemVerSortAndStrictConflictExtraction() throws {
+        // 1. Numeric SemVer sorting for nvm Node version directories (v25 > v22 > v18 > v9 > v8)
+        let sortedVersions = TrellisCLIResolver.sortNodeVersionNamesDescending([
+            "v9.11.2", "v25.2.1", "v22.1.0", "v18.20.4", "v8.17.0", ".DS_Store",
+        ])
+        try expect(
+            sortedVersions == ["v25.2.1", "v22.1.0", "v18.20.4", "v9.11.2", "v8.17.0"],
+            "Expected numeric descending nvm sort, got \(sortedVersions)"
+        )
+
+        // 2. Strict TrellisVersionComparator parsing (reject malformed core tokens, handle +build and v-prefix)
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "1.foo.2", cliVersion: "1.2.0") == .differentChannel,
+            "Malformed non-numeric version segment must not coerce to 1.2.0"
+        )
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "0.7.1+build.5", cliVersion: "0.7.1") == .upToDate,
+            "SemVer build metadata must be stripped during comparison"
+        )
+        try expect(
+            TrellisVersionComparator.compare(projectVersion: "v0.7.1-personal.6", cliVersion: "0.7.1-personal.6") == .upToDate,
+            "Matching prereleases differing only by leading v must be upToDate"
+        )
+        try expect(
+            TrellisVersionComparator.extractVersion(from: "0.7.1-personal.6+abc123\n") == "0.7.1-personal.6+abc123",
+            "extractVersion should accept SemVer +build metadata"
+        )
+
+        // 3. Strict separation between preview modified paths and created `.new` paths
+        let mixedDryRun = """
+          Files to delete:
+            ? .claude/commands/old.md (modified, skipped)
+
+          Shadowed legacy Antigravity skills cleanup (.agent/skills/ → .agents/skills/):
+            ? .agent/skills/trellis-check/ (contains modified or custom files, skipped — merge into .agents/skills/ manually)
+
+          Modified by you (need your decision):
+            ? .trellis/config.yaml
+            ? AGENTS.md
+
+          Config sections to add:
+            + "Spec Injection (Soft Cap)" → .trellis/config.yaml
+        """
+        let previewPaths = TaskActionRunner.extractModifiedPreviewPaths(from: mixedDryRun)
+        try expect(
+            previewPaths == [".trellis/config.yaml", "AGENTS.md"],
+            "extractModifiedPreviewPaths must ignore skipped delete/legacy lines, got \(previewPaths)"
+        )
+        let dryRunCreatedNew = TaskActionRunner.extractCreatedNewFilePaths(from: mixedDryRun)
+        try expect(
+            dryRunCreatedNew.isEmpty,
+            "Dry-run output must yield zero created .new files, got \(dryRunCreatedNew)"
+        )
+
+        let createNewOutput = """
+          ✓ Created: .trellis/config.yaml.new
+          ✓ Created: .trellis/scripts/brand-new.py
+          ✓ Created: AGENTS.md.new
+        """
+        let createdNew = TaskActionRunner.extractCreatedNewFilePaths(from: createNewOutput)
+        try expect(
+            createdNew == [".trellis/config.yaml", "AGENTS.md"],
+            "extractCreatedNewFilePaths must strictly capture only *.new entries, got \(createdNew)"
+        )
     }
 }
 
@@ -1588,5 +1670,9 @@ public enum TrellisCoreTestRunner {
 
 @Test func trellisVersionDriftComparisonAndBannerExtraction() throws {
     try TrellisCoreTestRunner.testTrellisVersionDriftComparisonAndBannerExtraction()
+}
+
+@Test func cliResolverSemVerSortAndStrictConflictExtraction() throws {
+    try TrellisCoreTestRunner.testCLIResolverSemVerSortAndStrictConflictExtraction()
 }
 #endif

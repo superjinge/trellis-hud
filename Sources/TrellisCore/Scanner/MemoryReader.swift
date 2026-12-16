@@ -164,7 +164,8 @@ public enum MemoryReader: Sendable {
         limit: Int = 30,
         timeoutSeconds: Double = 3.0
     ) -> [MemorySessionItem]? {
-        guard let trellisBin = resolveTrellisExecutable() else { return nil }
+        guard let trellisBin = TrellisCLIResolver.resolveExecutable() else { return nil }
+        let binDir = URL(fileURLWithPath: trellisBin).deletingLastPathComponent().path
 
         var args = ["mem"]
         if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
@@ -182,6 +183,7 @@ public enum MemoryReader: Sendable {
         let result = SubprocessRunner.run(
             executable: trellisBin,
             arguments: args,
+            environment: TaskActionRunner.augmentedEnvironment(prependingDir: binDir),
             timeoutSeconds: timeoutSeconds
         )
         guard result.succeeded,
@@ -661,7 +663,7 @@ public enum MemoryReader: Sendable {
         } catch {
             return readPrefixText(path: path, maxBytes: maxBytes)
         }
-        let data = (try? handle.readToEnd()) ?? Data()
+        let data = (try? handle.read(upToCount: maxBytes)) ?? Data()
         var text = String(decoding: data, as: UTF8.self)
         // Drop the potentially torn leading partial line at the seek boundary.
         if let firstNewline = text.firstIndex(of: "\n") {
@@ -1075,39 +1077,6 @@ public enum MemoryReader: Sendable {
         let na = ConfigStore.normalizePath(a)
         let nb = ConfigStore.normalizePath(b)
         return na == nb || na.hasPrefix(nb + "/")
-    }
-
-    private static func resolveTrellisExecutable() -> String? {
-        let fm = FileManager.default
-        let home = NSHomeDirectory()
-        var candidates = [
-            "/opt/homebrew/bin/trellis",
-            "/usr/local/bin/trellis",
-            (home as NSString).appendingPathComponent(".local/bin/trellis"),
-            (home as NSString).appendingPathComponent(".npm-global/bin/trellis"),
-        ]
-
-        // Probe nvm-managed Node installations (`~/.nvm/versions/node/<ver>/bin/trellis`), newest first.
-        let nvmNodeDir = (home as NSString).appendingPathComponent(".nvm/versions/node")
-        if let versions = try? fm.contentsOfDirectory(atPath: nvmNodeDir) {
-            for version in versions.sorted().reversed() where !version.hasPrefix(".") {
-                let candidate = (((nvmNodeDir as NSString)
-                    .appendingPathComponent(version) as NSString)
-                    .appendingPathComponent("bin/trellis"))
-                candidates.append(candidate)
-            }
-        }
-
-        for path in candidates where fm.isExecutableFile(atPath: path) {
-            return path
-        }
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                let candidate = (String(dir) as NSString).appendingPathComponent("trellis")
-                if fm.isExecutableFile(atPath: candidate) { return candidate }
-            }
-        }
-        return nil
     }
 
     private static func decodeTrellisMemJSON(_ json: Any) -> [MemorySessionItem] {

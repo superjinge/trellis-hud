@@ -59,6 +59,13 @@ public struct SpecDocument: Sendable, Codable, Equatable, Identifiable, Hashable
         return "\(byteSize) B"
     }
 
+    public var formattedCharCount: String {
+        if charCount >= 1000 {
+            return String(format: "%.1fk ch", Double(charCount) / 1000.0)
+        }
+        return "\(charCount) ch"
+    }
+
     public init(
         relativePath: String,
         absolutePath: String,

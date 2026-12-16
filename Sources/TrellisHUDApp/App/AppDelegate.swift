@@ -282,7 +282,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     @objc private func menuRefresh() {
-        store.refreshAll()
+        store.refreshAll(forceVersionProbe: true)
     }
 
     @objc private func menuToggleLaunchAtLogin() {

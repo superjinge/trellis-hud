@@ -951,7 +951,7 @@ public final class HUDStore {
 
     // MARK: Refresh Pipeline (Equality-Guarded, Zero Double-Scan, Lazy History)
 
-    public func refreshAll() {
+    public func refreshAll(forceVersionProbe: Bool = false) {
         refreshTask?.cancel()
         if !isRefreshing { isRefreshing = true }
         let currentProvider = provider
@@ -963,7 +963,10 @@ public final class HUDStore {
 
         refreshTask = Task { [weak self] in
             let (discovered, cliVersion) = await Task.detached(priority: .userInitiated) {
-                (
+                if forceVersionProbe {
+                    TrellisCLIResolver.invalidateVersionCache()
+                }
+                return (
                     currentProvider.discoverProjects(roots, dynamicProjects),
                     currentProvider.resolveCLIVersion()
                 )
@@ -1283,11 +1286,17 @@ public final class HUDStore {
         }
         isRunningSpecCheck = true
         let currentProvider = provider
+        let specRefs = activeTasks.flatMap(\.artifacts.specRefs)
         Task { [weak self] in
             let result = await currentProvider.runSpecCheck(projectPath)
+            let refreshedSpecsAndGit = await Task.detached(priority: .userInitiated) {
+                currentProvider.scanSpecsAndGit(projectPath, specRefs)
+            }.value
             guard let self else { return }
             self.isRunningSpecCheck = false
             guard self.selectedProject?.path == projectPath else { return }
+            if self.specs != refreshedSpecsAndGit.0 { self.specs = refreshedSpecsAndGit.0 }
+            if self.gitStatus != refreshedSpecsAndGit.1 { self.gitStatus = refreshedSpecsAndGit.1 }
             self.specCheckResult = result
             if !result.success {
                 let firstLine = (result.message.isEmpty ? result.stderr : result.message)
@@ -1305,9 +1314,27 @@ public final class HUDStore {
 
     public func copySpecCleanupPrompt() {
         guard let project = selectedProject else { return }
+        let specRoot = (ConfigStore.normalizePath(project.path) as NSString)
+            .appendingPathComponent(".trellis/spec")
+        let specsForPrompt: [SpecDocument]
+        if FileManager.default.fileExists(atPath: specRoot) {
+            let specRefs = activeTasks.flatMap(\.artifacts.specRefs)
+            let modifiedPaths = gitStatus?.modifiedPaths ?? []
+            let freshSpecs = SpecAndGitAnalyzer.scanSpecs(
+                projectPath: project.path,
+                modifiedFiles: modifiedPaths,
+                referencedSpecPaths: specRefs
+            )
+            if self.specs != freshSpecs {
+                self.specs = freshSpecs
+            }
+            specsForPrompt = freshSpecs
+        } else {
+            specsForPrompt = specs
+        }
         let limits = SpecAndGitAnalyzer.readSpecBudgetLimits(projectPath: project.path)
         let prompt = SpecAndGitAnalyzer.buildSpecCleanupPrompt(
-            specs: specs,
+            specs: specsForPrompt,
             projectName: project.name,
             limits: limits
         )
@@ -1316,9 +1343,25 @@ public final class HUDStore {
         showToast(l10n.t("Spec cleanup prompt copied", "已复制 Spec 清理提示词"))
     }
 
+    /// Paths reported as user-modified during preview (or `.new` copies created during `--create-new`).
     public var upgradeConflictPaths: [String] {
         guard let result = upgradeActionResult else { return [] }
-        return TaskActionRunner.extractConflictPaths(from: result.stdout)
+        switch result.action {
+        case .trellisUpdateCreateNew:
+            return TaskActionRunner.extractCreatedNewFilePaths(from: result.stdout)
+        case .trellisUpdateDryRun:
+            return TaskActionRunner.extractModifiedPreviewPaths(from: result.stdout)
+        default:
+            return []
+        }
+    }
+
+    /// `.new` template copies actually written to disk by `trellis update --create-new`.
+    public var upgradeCreatedNewPaths: [String] {
+        guard let result = upgradeActionResult, result.action == .trellisUpdateCreateNew else {
+            return []
+        }
+        return TaskActionRunner.extractCreatedNewFilePaths(from: result.stdout)
     }
 
     public func runUpdateDryRun() {
@@ -1335,7 +1378,7 @@ public final class HUDStore {
 
     public func copyMergeNewFilesPrompt(overridePaths: [String]? = nil) {
         guard let project = selectedProject else { return }
-        let paths = overridePaths ?? upgradeConflictPaths
+        let paths = overridePaths ?? upgradeCreatedNewPaths
         let prompt = TaskActionRunner.buildMergeNewFilesPrompt(
             projectName: project.name,
             conflictPaths: paths
@@ -1349,7 +1392,7 @@ public final class HUDStore {
     }
 
     private func runProjectUpdateAction(mode: TrellisUpdateMode) {
-        guard !isRunningUpgradeAction else { return }
+        guard !isRunningUpgradeAction && !isRunningBatchUpgrade else { return }
         guard let project = selectedProject else {
             showToast(l10n.t("Select a Trellis project first", "请先选择一个 Trellis 项目"), isError: true)
             return
@@ -1370,9 +1413,9 @@ public final class HUDStore {
                     break
                 case .safeSkip:
                     self.showToast(self.l10n.t("Workspace Trellis updated", "工作区 Trellis 已安全升级"))
-                    self.refreshAll()
+                    self.refreshAll(forceVersionProbe: true)
                 case .safeCreateNew:
-                    let createdPaths = TaskActionRunner.extractConflictPaths(from: result.stdout)
+                    let createdPaths = TaskActionRunner.extractCreatedNewFilePaths(from: result.stdout)
                     if !createdPaths.isEmpty {
                         let prompt = TaskActionRunner.buildMergeNewFilesPrompt(
                             projectName: projectName,
@@ -1387,7 +1430,7 @@ public final class HUDStore {
                     } else {
                         self.showToast(self.l10n.t("Workspace Trellis updated (no conflicts)", "工作区 Trellis 已升级（无冲突文件）"))
                     }
-                    self.refreshAll()
+                    self.refreshAll(forceVersionProbe: true)
                 }
             } else {
                 let firstLine = (result.message.isEmpty ? result.stderr : result.message)
@@ -1446,7 +1489,7 @@ public final class HUDStore {
 
                 self.batchUpdateItems[idx].result = result
                 if result.success {
-                    let conflicts = createNew ? TaskActionRunner.extractConflictPaths(from: result.stdout) : []
+                    let conflicts = createNew ? TaskActionRunner.extractCreatedNewFilePaths(from: result.stdout) : []
                     self.batchUpdateItems[idx].conflictPaths = conflicts
                     self.batchUpdateItems[idx].state = conflicts.isEmpty ? .succeededClean : .succeededWithNewFiles
                 } else {
@@ -1482,7 +1525,7 @@ public final class HUDStore {
                 ))
             }
 
-            self.refreshAll()
+            self.refreshAll(forceVersionProbe: true)
         }
     }
 

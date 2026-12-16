@@ -115,7 +115,7 @@ public enum SpecAndGitAnalyzer: Sendable {
             "请帮我清理项目 \(projectName) 的 `.trellis/spec/` 规范文档：",
             "1. 先运行 `python3 ./.trellis/scripts/task.py spec-check`（若旧版脚本暂不支持，则直接扫描 `.trellis/spec/` 的体积、孤儿文件、断链和 `paths:` 串台）。",
             "2. 按 P0（超硬上限/断链/串台）与 P1（超软上限/去重瘦身）给出精简拆分方案，保留全部核心契约与避坑规则，去掉一次性任务流水账。",
-            "3. 建议单篇控制在 ≤ \(limits.softMaxChars > 0 ? limits.softMaxChars : 9000) 字符，严格低于 \(limits.hardMaxBytes > 0 ? limits.hardMaxBytes : 32768) 字节。",
+            "3. 建议单篇控制在 ≤ \(limits.softMaxChars > 0 ? limits.softMaxChars : SpecBudgetLimits.defaultSoftMaxChars) 字符，严格低于 \(limits.hardMaxBytes > 0 ? limits.hardMaxBytes : SpecBudgetLimits.defaultHardMaxBytes) 字节。",
         ]
         if !oversized.isEmpty {
             lines.append("")
@@ -230,7 +230,8 @@ public enum SpecAndGitAnalyzer: Sendable {
                 displayName = String(fileName.dropLast(3))
             }
 
-            let (lineCount, isEmptyTemplate) = evaluateSpecHealth(content: content)
+            let lineCount = countPhysicalLines(content)
+            let isEmptyTemplate = isEmptySpecTemplate(content: content)
             let byteSize = content.utf8.count
             let charCount = content.count
             let budgetStatus = evaluateBudgetStatus(
@@ -452,15 +453,28 @@ public enum SpecAndGitAnalyzer: Sendable {
         }
     }
 
+    /// Counts real physical lines (matching `wc -l` and Python `len(text.splitlines())`):
+    /// empty content returns `0`; a single trailing newline does not add an extra line.
+    public static func countPhysicalLines(_ content: String) -> Int {
+        guard !content.isEmpty else { return 0 }
+        let normalized = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var parts = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        if parts.last?.isEmpty == true {
+            parts.removeLast()
+        }
+        return parts.count
+    }
+
     // MARK: - Private Helpers
 
-    private static func evaluateSpecHealth(content: String) -> (lineCount: Int, isEmptyTemplate: Bool) {
+    private static func isEmptySpecTemplate(content: String) -> Bool {
         let lines = content.components(separatedBy: .newlines)
         var inHtmlComment = false
         var inFrontmatter = false
         var sawPlaceholder = false
         var substantiveLines = 0
-        var nonEmptyLines = 0
 
         for (idx, rawLine) in lines.enumerated() {
             let t = rawLine.trimmingCharacters(in: .whitespaces)
@@ -474,7 +488,6 @@ public enum SpecAndGitAnalyzer: Sendable {
             }
 
             if t.isEmpty { continue }
-            nonEmptyLines += 1
 
             if t.contains("<!--") { inHtmlComment = true }
             if inHtmlComment {
@@ -499,8 +512,7 @@ public enum SpecAndGitAnalyzer: Sendable {
             substantiveLines += 1
         }
 
-        let isEmpty = (sawPlaceholder && substantiveLines < 12) || substantiveLines < 5
-        return (nonEmptyLines, isEmpty)
+        return (sawPlaceholder && substantiveLines < 12) || substantiveLines < 5
     }
 
     private static func globToRegex(_ pattern: String) -> String {

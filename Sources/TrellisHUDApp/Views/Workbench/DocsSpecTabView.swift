@@ -375,7 +375,9 @@ struct DocsSpecTabView: View {
                     )
                     StatusPill(text: "\(spec.lineCount)L", color: .secondary)
                     StatusPill(
-                        text: spec.formattedSize,
+                        text: spec.budgetStatus == .softOversized
+                            ? "\(spec.formattedCharCount) · \(spec.formattedSize)"
+                            : spec.formattedSize,
                         color: specBudgetColor(spec.budgetStatus),
                         systemImage: spec.budgetStatus == .oversized ? "exclamationmark.triangle.fill" : nil
                     )
@@ -672,10 +674,14 @@ private struct SpecLayerNode: View {
                                     .background(Color.green.opacity(0.18), in: Capsule())
                             }
 
-                            if spec.budgetStatus != .ok {
+                            if spec.budgetStatus == .oversized {
                                 Text(spec.formattedSize)
                                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(spec.budgetStatus == .oversized ? Color.red : Color.orange)
+                                    .foregroundStyle(Color.red)
+                            } else if spec.budgetStatus == .softOversized {
+                                Text(spec.formattedCharCount)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Color.orange)
                             } else {
                                 Text("\(spec.lineCount)L")
                                     .font(.system(size: 9.5, design: .monospaced))
