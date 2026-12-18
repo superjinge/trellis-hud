@@ -88,12 +88,12 @@ public struct HUDDataProvider: Sendable {
     public var scanActiveTasks: @Sendable (String) -> [TaskSnapshot]
     public var scanArchivedTasks: @Sendable (String) -> [TaskSnapshot]
     public var loadDocument: @Sendable (String, String) -> String?
-    public var scanSpecsAndGit: @Sendable (String, [String]) -> ([SpecDocument], GitStatusSnapshot?)
+    public var scanSpecsAndGit: @Sendable (String, String?, [String]) -> ([SpecDocument], GitStatusSnapshot?)
     public var scanChannels: @Sendable () -> [ChannelInfo]
     public var scanJournals: @Sendable (String) -> [WorkspaceJournal]
     public var searchMemory: @Sendable (String, String?) -> [MemorySessionItem]
     public var loadMemorySession: @Sendable (MemorySessionItem) -> [MemoryExcerpt]
-    public var runTaskAction: @Sendable (ActionKind, String, String) async -> ActionResult
+    public var runTaskAction: @Sendable (ActionKind, String, String, Bool) async -> ActionResult
     public var resolveCLIVersion: @Sendable () -> String?
     public var runSpecCheck: @Sendable (String) async -> ActionResult
     public var runProjectUpdate: @Sendable (String, TrellisUpdateMode) async -> ActionResult
@@ -110,14 +110,14 @@ public struct HUDDataProvider: Sendable {
         scanActiveTasks: @escaping @Sendable (String) -> [TaskSnapshot],
         scanArchivedTasks: @escaping @Sendable (String) -> [TaskSnapshot],
         loadDocument: @escaping @Sendable (String, String) -> String?,
-        scanSpecsAndGit: @escaping @Sendable (String, [String]) -> ([SpecDocument], GitStatusSnapshot?),
+        scanSpecsAndGit: @escaping @Sendable (String, String?, [String]) -> ([SpecDocument], GitStatusSnapshot?),
         scanChannels: @escaping @Sendable () -> [ChannelInfo],
         scanJournals: @escaping @Sendable (String) -> [WorkspaceJournal],
         searchMemory: @escaping @Sendable (String, String?) -> [MemorySessionItem],
         loadMemorySession: @escaping @Sendable (MemorySessionItem) -> [MemoryExcerpt] = {
             MemoryReader.loadSessionExcerpts(for: $0)
         },
-        runTaskAction: @escaping @Sendable (ActionKind, String, String) async -> ActionResult,
+        runTaskAction: @escaping @Sendable (ActionKind, String, String, Bool) async -> ActionResult,
         resolveCLIVersion: @escaping @Sendable () -> String? = { nil },
         runSpecCheck: @escaping @Sendable (String) async -> ActionResult = { _ in
             ActionResult(success: false, action: .specCheck, exitCode: 1, message: "Not configured")
@@ -204,9 +204,10 @@ public struct HUDDataProvider: Sendable {
             loadDocument: { taskDir, relativePath in
                 ProjectScanner.loadTaskDocument(taskDir: taskDir, relativePath: relativePath)
             },
-            scanSpecsAndGit: { projectPath, specRefs in
+            scanSpecsAndGit: { projectPath, gitPath, specRefs in
                 let report = SpecAndGitAnalyzer.analyzeGovernance(
                     projectPath: projectPath,
+                    gitPath: gitPath,
                     referencedSpecPaths: specRefs
                 )
                 return (report.specs, report.gitStatus)
@@ -223,12 +224,16 @@ public struct HUDDataProvider: Sendable {
             loadMemorySession: { session in
                 MemoryReader.loadSessionExcerpts(for: session, maxTurns: 60, maxCharsPerTurn: 2000)
             },
-            runTaskAction: { action, projectPath, taskDir in
+            runTaskAction: { action, projectPath, taskDir, allowEmptyContext in
                 switch action {
                 case .validate:
                     return await actionRunner.validateTask(projectPath: projectPath, taskDir: taskDir)
                 case .start:
-                    return await actionRunner.startTask(projectPath: projectPath, taskDir: taskDir)
+                    return await actionRunner.startTask(
+                        projectPath: projectPath,
+                        taskDir: taskDir,
+                        allowEmptyContext: allowEmptyContext
+                    )
                 case .archive:
                     return await actionRunner.archiveTask(projectPath: projectPath, taskDir: taskDir)
                 default:
@@ -411,6 +416,7 @@ public final class HUDStore {
     private var toastDismissTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var projectDetailTask: Task<Void, Never>?
+    private var gitRefreshTask: Task<Void, Never>?
     private var historyTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var sessionRegistry: SessionRegistry = SessionRegistry()
@@ -828,6 +834,7 @@ public final class HUDStore {
         if let firstDoc = selectedTask?.artifacts.documentPaths.first {
             loadDocument(firstDoc)
         }
+        refreshSpecsAndGitForSelectedTaskIfNeeded()
     }
 
     public func selectChannel(_ id: String?) {
@@ -953,6 +960,7 @@ public final class HUDStore {
 
     public func refreshAll(forceVersionProbe: Bool = false) {
         refreshTask?.cancel()
+        gitRefreshTask?.cancel()
         if !isRefreshing { isRefreshing = true }
         let currentProvider = provider
         let roots = config.roots
@@ -992,32 +1000,33 @@ public final class HUDStore {
             self.onWatchedPathsChanged?(watchedPaths)
 
             let targetProject = self.selectedProjectPath
-            let result = await Task.detached(priority: .userInitiated) {
-                let rawActive = targetProject.map { currentProvider.scanActiveTasks($0) } ?? []
-                let specRefs = rawActive.flatMap(\.artifacts.specRefs)
-                let specsAndGit = targetProject.map { currentProvider.scanSpecsAndGit($0, specRefs) } ?? ([], nil)
-                let active = targetProject.map {
-                    ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
-                } ?? rawActive
+            let preferredTaskId = self.selectedTaskId
+            let (workspace, channels) = await Task.detached(priority: .userInitiated) {
+                let workspace = Self.scanProjectWorkspace(
+                    provider: currentProvider,
+                    projectPath: targetProject,
+                    preferredTaskId: preferredTaskId,
+                    shouldLoadHistory: shouldLoadHistory,
+                    historyQuery: query
+                )
                 let channels = currentProvider.scanChannels()
-                let archived = shouldLoadHistory ? (targetProject.map { currentProvider.scanArchivedTasks($0) } ?? []) : nil
-                let journals = shouldLoadHistory ? (targetProject.map { currentProvider.scanJournals($0) } ?? []) : nil
-                let memory = shouldLoadHistory ? currentProvider.searchMemory(query, targetProject) : nil
-                return (active, specsAndGit.0, specsAndGit.1, channels, archived, journals, memory)
+                return (workspace, channels)
             }.value
             guard !Task.isCancelled else { return }
 
-            if self.channels != result.3 { self.channels = result.3 }
+            if self.channels != channels { self.channels = channels }
             guard self.selectedProjectPath == targetProject else {
                 if self.isRefreshing { self.isRefreshing = false }
                 return
             }
 
-            if self.activeTasks != result.0 { self.activeTasks = result.0 }
-            if self.specs != result.1 { self.specs = result.1 }
-            if self.gitStatus != result.2 { self.gitStatus = result.2 }
+            if self.activeTasks != workspace.activeTasks { self.activeTasks = workspace.activeTasks }
+            if self.specs != workspace.specs { self.specs = workspace.specs }
+            if self.gitStatus != workspace.gitStatus { self.gitStatus = workspace.gitStatus }
 
-            if let archived = result.4, let journals = result.5, let memory = result.6 {
+            if let archived = workspace.archivedTasks,
+               let journals = workspace.journals,
+               let memory = workspace.memorySessions {
                 if self.archivedTasks != archived { self.archivedTasks = archived }
                 if self.journals != journals { self.journals = journals }
                 if self.memorySessions != memory { self.memorySessions = memory }
@@ -1032,6 +1041,9 @@ public final class HUDStore {
                 preferred: self.selectedTaskId,
                 availableIds: self.activeTasks.map(\.id)
             )
+            if self.selectedTask?.existingWorktreePath != workspace.scannedWorktreePath {
+                self.refreshSpecsAndGitForSelectedTaskIfNeeded()
+            }
             if self.selectedSpecPath == nil || !self.specs.contains(where: { $0.relativePath == self.selectedSpecPath }) {
                 self.selectedSpecPath = self.specs.first?.relativePath
             }
@@ -1053,31 +1065,32 @@ public final class HUDStore {
 
     public func refreshSelectedProjectDetails() {
         projectDetailTask?.cancel()
+        gitRefreshTask?.cancel()
         let currentProvider = provider
         let targetProject = selectedProjectPath
+        let preferredTaskId = selectedTaskId
         let shouldLoadHistory = (selectedTab == .history)
         let query = historyQuery
 
         projectDetailTask = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
-                let rawActive = targetProject.map { currentProvider.scanActiveTasks($0) } ?? []
-                let specRefs = rawActive.flatMap(\.artifacts.specRefs)
-                let specsAndGit = targetProject.map { currentProvider.scanSpecsAndGit($0, specRefs) } ?? ([], nil)
-                let active = targetProject.map {
-                    ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
-                } ?? rawActive
-                let archived = shouldLoadHistory ? (targetProject.map { currentProvider.scanArchivedTasks($0) } ?? []) : nil
-                let journals = shouldLoadHistory ? (targetProject.map { currentProvider.scanJournals($0) } ?? []) : nil
-                let memory = shouldLoadHistory ? currentProvider.searchMemory(query, targetProject) : nil
-                return (active, specsAndGit.0, specsAndGit.1, archived, journals, memory)
+            let workspace = await Task.detached(priority: .userInitiated) {
+                Self.scanProjectWorkspace(
+                    provider: currentProvider,
+                    projectPath: targetProject,
+                    preferredTaskId: preferredTaskId,
+                    shouldLoadHistory: shouldLoadHistory,
+                    historyQuery: query
+                )
             }.value
             guard !Task.isCancelled, let self else { return }
             guard self.selectedProjectPath == targetProject else { return }
 
-            if self.activeTasks != result.0 { self.activeTasks = result.0 }
-            if self.specs != result.1 { self.specs = result.1 }
-            if self.gitStatus != result.2 { self.gitStatus = result.2 }
-            if let archived = result.3, let journals = result.4, let memory = result.5 {
+            if self.activeTasks != workspace.activeTasks { self.activeTasks = workspace.activeTasks }
+            if self.specs != workspace.specs { self.specs = workspace.specs }
+            if self.gitStatus != workspace.gitStatus { self.gitStatus = workspace.gitStatus }
+            if let archived = workspace.archivedTasks,
+               let journals = workspace.journals,
+               let memory = workspace.memorySessions {
                 if self.archivedTasks != archived { self.archivedTasks = archived }
                 if self.journals != journals { self.journals = journals }
                 if self.memorySessions != memory { self.memorySessions = memory }
@@ -1092,10 +1105,86 @@ public final class HUDStore {
                 preferred: self.selectedTaskId,
                 availableIds: self.activeTasks.map(\.id)
             )
+            if self.selectedTask?.existingWorktreePath != workspace.scannedWorktreePath {
+                self.refreshSpecsAndGitForSelectedTaskIfNeeded()
+            }
             self.selectedSpecPath = self.specs.first?.relativePath
             if let doc = self.selectedTask?.artifacts.documentPaths.first {
                 self.loadDocument(doc)
             }
+        }
+    }
+
+    private struct ProjectWorkspaceScanResult: Sendable {
+        let activeTasks: [TaskSnapshot]
+        let specs: [SpecDocument]
+        let gitStatus: GitStatusSnapshot?
+        let scannedWorktreePath: String?
+        let archivedTasks: [TaskSnapshot]?
+        let journals: [WorkspaceJournal]?
+        let memorySessions: [MemorySessionItem]?
+    }
+
+    private nonisolated static func scanProjectWorkspace(
+        provider: HUDDataProvider,
+        projectPath: String?,
+        preferredTaskId: String?,
+        shouldLoadHistory: Bool,
+        historyQuery: String
+    ) -> ProjectWorkspaceScanResult {
+        let rawActive = projectPath.map { provider.scanActiveTasks($0) } ?? []
+        let resolvedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+            preferred: preferredTaskId,
+            availableIds: rawActive.map(\.id)
+        )
+        let preferredGitPath = resolvedTaskId
+            .flatMap { id in rawActive.first(where: { $0.id == id }) }?
+            .existingWorktreePath
+        let specRefs = rawActive.flatMap(\.artifacts.specRefs)
+        let specsAndGit = projectPath.map {
+            provider.scanSpecsAndGit($0, preferredGitPath, specRefs)
+        } ?? ([], nil)
+        let active = projectPath.map {
+            ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
+        } ?? rawActive
+        let archived = shouldLoadHistory ? (projectPath.map { provider.scanArchivedTasks($0) } ?? []) : nil
+        let journals = shouldLoadHistory ? (projectPath.map { provider.scanJournals($0) } ?? []) : nil
+        let memory = shouldLoadHistory ? provider.searchMemory(historyQuery, projectPath) : nil
+        return ProjectWorkspaceScanResult(
+            activeTasks: active,
+            specs: specsAndGit.0,
+            gitStatus: specsAndGit.1,
+            scannedWorktreePath: preferredGitPath,
+            archivedTasks: archived,
+            journals: journals,
+            memorySessions: memory
+        )
+    }
+
+    /// Re-scans Git status & spec coverage only when switching to a task whose effective git directory
+    /// (its existing `worktree_path`, or the main project path) differs from the currently loaded `gitStatus`.
+    private func refreshSpecsAndGitForSelectedTaskIfNeeded() {
+        guard let targetProject = selectedProjectPath else { return }
+        let desiredWorktree = selectedTask?.existingWorktreePath
+        let desiredGitDir = desiredWorktree ?? ConfigStore.normalizePath(targetProject)
+        gitRefreshTask?.cancel()
+        if let current = gitStatus, current.projectPath == desiredGitDir {
+            return
+        }
+
+        let currentProvider = provider
+        let targetTaskId = selectedTask?.id
+        let specRefs = activeTasks.flatMap(\.artifacts.specRefs)
+        gitRefreshTask = Task { [weak self] in
+            let specsAndGit = await Task.detached(priority: .userInitiated) {
+                currentProvider.scanSpecsAndGit(targetProject, desiredWorktree, specRefs)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard self.selectedProjectPath == targetProject, self.selectedTask?.id == targetTaskId else {
+                return
+            }
+            if self.specs != specsAndGit.0 { self.specs = specsAndGit.0 }
+            if self.gitStatus != specsAndGit.1 { self.gitStatus = specsAndGit.1 }
         }
     }
 
@@ -1253,7 +1342,7 @@ public final class HUDStore {
 
     public func jumpToTerminal(agent: AgentKind? = nil) {
         let preferredAgent = agent ?? activeSessions.first?.agent
-        let projectPath = selectedProjectPath ?? activeSessions.first?.projectPath
+        let projectPath = selectedTask?.existingWorktreePath ?? selectedProjectPath ?? activeSessions.first?.projectPath
         onJumpToTerminal?(preferredAgent, projectPath)
     }
 
@@ -1287,16 +1376,19 @@ public final class HUDStore {
         isRunningSpecCheck = true
         let currentProvider = provider
         let specRefs = activeTasks.flatMap(\.artifacts.specRefs)
+        let gitPath = selectedTask?.existingWorktreePath
         Task { [weak self] in
             let result = await currentProvider.runSpecCheck(projectPath)
             let refreshedSpecsAndGit = await Task.detached(priority: .userInitiated) {
-                currentProvider.scanSpecsAndGit(projectPath, specRefs)
+                currentProvider.scanSpecsAndGit(projectPath, gitPath, specRefs)
             }.value
             guard let self else { return }
             self.isRunningSpecCheck = false
             guard self.selectedProject?.path == projectPath else { return }
-            if self.specs != refreshedSpecsAndGit.0 { self.specs = refreshedSpecsAndGit.0 }
-            if self.gitStatus != refreshedSpecsAndGit.1 { self.gitStatus = refreshedSpecsAndGit.1 }
+            if self.selectedTask?.existingWorktreePath == gitPath {
+                if self.specs != refreshedSpecsAndGit.0 { self.specs = refreshedSpecsAndGit.0 }
+                if self.gitStatus != refreshedSpecsAndGit.1 { self.gitStatus = refreshedSpecsAndGit.1 }
+            }
             self.specCheckResult = result
             if !result.success {
                 let firstLine = (result.message.isEmpty ? result.stderr : result.message)
@@ -1572,9 +1664,10 @@ public final class HUDStore {
         let currentProvider = provider
         let projectPath = task.projectPath
         let taskDir = task.dir
+        let allowEmptyContext = (action == .start) && !task.workflowDefinition.requiresContextCuration
 
         Task { [weak self] in
-            let result = await currentProvider.runTaskAction(action, projectPath, taskDir)
+            let result = await currentProvider.runTaskAction(action, projectPath, taskDir, allowEmptyContext)
             guard let self else { return }
             self.runningAction = nil
             self.lastActionResult = result
@@ -1653,6 +1746,7 @@ public final class HUDStore {
            let match = activeTasks.first(where: { $0.dir == taskId || $0.record.id == taskId }),
            selectedTaskId != match.id {
             selectedTaskId = match.id
+            refreshSpecsAndGitForSelectedTaskIfNeeded()
         }
     }
 

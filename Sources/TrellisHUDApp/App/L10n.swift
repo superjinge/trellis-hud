@@ -59,6 +59,7 @@ public struct L10n: Sendable, Equatable {
         switch lower {
         case "plan": return t("Plan", "规划")
         case "execute": return t("Execute", "执行")
+        case "verify": return t("Verify", "验证")
         case "finish": return t("Finish", "收尾")
         default: return definition.title
         }

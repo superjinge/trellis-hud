@@ -73,6 +73,24 @@ public struct ConfigStore: Sendable {
         return path
     }
 
+    /// Resolves a potentially relative or `~`-prefixed path against `baseDir` and normalizes it.
+    /// Returns `nil` when `rawPath` is nil or whitespace-only.
+    public static func resolvePath(_ rawPath: String?, relativeTo baseDir: String) -> String? {
+        guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let expanded = expandHome(trimmed)
+        if expanded.hasPrefix("/") {
+            return normalizePath(expanded)
+        }
+        let normalizedBase = normalizePath(baseDir)
+        let joined = URL(fileURLWithPath: normalizedBase, isDirectory: true)
+            .appendingPathComponent(expanded)
+            .standardizedFileURL
+            .path
+        return normalizePath(joined)
+    }
+
     /// Non-throwing read for UI startup: falls back to `HUDConfig()` if absent or corrupt.
     public func load() -> HUDConfig {
         (try? loadStrict()) ?? HUDConfig()

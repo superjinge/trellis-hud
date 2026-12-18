@@ -153,6 +153,8 @@ public struct GitStatusSnapshot: Sendable, Codable, Equatable, Hashable {
 
     public var isClean: Bool { changes.isEmpty }
     public var modifiedPaths: [String] { changes.map(\.path) }
+    /// `true` when `git status` succeeded (a branch or detached HEAD was detected).
+    public var isValidRepository: Bool { branch != nil || isDetachedHead }
 
     public init(
         projectPath: String,

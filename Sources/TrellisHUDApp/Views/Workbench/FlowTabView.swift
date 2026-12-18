@@ -189,8 +189,12 @@ struct FlowTabView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     artifactChip(l10n.t("PRD", "需求 PRD"), ready: task.artifacts.hasPrd)
-                    artifactChip(l10n.t("Design", "设计"), ready: task.artifacts.hasDesign)
-                    artifactChip(l10n.t("Implement", "实施"), ready: task.artifacts.hasImplement)
+                    if task.workflowDefinition.requiresContextCuration || task.artifacts.hasDesign {
+                        artifactChip(l10n.t("Design", "设计"), ready: task.artifacts.hasDesign)
+                    }
+                    if task.workflowDefinition.requiresContextCuration || task.artifacts.hasImplement {
+                        artifactChip(l10n.t("Implement", "实施"), ready: task.artifacts.hasImplement)
+                    }
                     if task.artifacts.researchCount > 0 {
                         StatusPill(text: l10n.t("Research ×\(task.artifacts.researchCount)", "调研 ×\(task.artifacts.researchCount)"), color: .secondary)
                     }
@@ -199,6 +203,35 @@ struct FlowTabView: View {
                     }
                     if task.artifacts.checkContextCount > 0 {
                         StatusPill(text: l10n.t("Check Ctx \(task.artifacts.checkContextCount)", "校验上下文 \(task.artifacts.checkContextCount)"), color: .secondary)
+                    }
+                    if let wtPath = task.resolvedWorktreePath {
+                        let wtName = URL(fileURLWithPath: wtPath).lastPathComponent
+                        if task.worktreeExists == false {
+                            StatusPill(
+                                text: l10n.t("WT missing · \(wtName)", "工作树缺失 · \(wtName)"),
+                                color: .orange,
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .help(l10n.t(
+                                "Task worktree not found on disk: \(HUDVisuals.abbreviateHome(wtPath))",
+                                "任务登记的工作树目录不存在：\(HUDVisuals.abbreviateHome(wtPath))"
+                            ))
+                        } else {
+                            Button {
+                                store.revealInFinder(path: wtPath)
+                            } label: {
+                                StatusPill(
+                                    text: l10n.t("WT · \(wtName)", "工作树 · \(wtName)"),
+                                    color: .purple,
+                                    systemImage: "folder.badge.gearshape"
+                                )
+                            }
+                            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                            .help(l10n.t(
+                                "Task worktree: \(HUDVisuals.abbreviateHome(wtPath)) (Click to reveal in Finder)",
+                                "任务工作树：\(HUDVisuals.abbreviateHome(wtPath))（点击在访达中显示）"
+                            ))
+                        }
                     }
                     if task.committedOnBranchCount > 0 {
                         switch task.isTaskBranchClean {
@@ -583,8 +616,26 @@ struct FlowTabView: View {
                             systemImage: "arrow.triangle.branch"
                         )
                     }
-                    if git.isWorktree {
-                        StatusPill(text: l10n.t("Worktree", "工作树"), color: .purple)
+                    let isExternalCheckout = store.selectedProject.map {
+                        git.projectPath != $0.path
+                    } ?? false
+                    if git.isWorktree || isExternalCheckout {
+                        let wtPath = git.worktreePath ?? git.projectPath
+                        let wtName = URL(fileURLWithPath: wtPath).lastPathComponent
+                        Button {
+                            store.revealInFinder(path: wtPath)
+                        } label: {
+                            StatusPill(
+                                text: l10n.t("WT · \(wtName)", "工作树 · \(wtName)"),
+                                color: .purple,
+                                systemImage: "folder"
+                            )
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                        .help(l10n.t(
+                            "Inspecting worktree: \(HUDVisuals.abbreviateHome(wtPath)) (Click to reveal in Finder)",
+                            "正在查看工作树：\(HUDVisuals.abbreviateHome(wtPath))（点击在访达中显示）"
+                        ))
                     }
                     if git.ahead > 0 || git.behind > 0 {
                         StatusPill(text: "↑\(git.ahead) ↓\(git.behind)", color: .secondary)
@@ -602,6 +653,25 @@ struct FlowTabView: View {
                 }
             }
         } content: {
+            if let missingWT = store.selectedTask?.resolvedWorktreePath,
+               store.selectedTask?.worktreeExists == false {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                    Text(l10n.t(
+                        "Task worktree not found (\(HUDVisuals.abbreviateHome(missingWT))); showing main repository status.",
+                        "任务工作树目录不存在（\(HUDVisuals.abbreviateHome(missingWT))），当前回退显示主仓库状态。"
+                    ))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.primary.opacity(0.88))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }
+
             if let git {
                 if git.changes.isEmpty {
                     Text(l10n.t("Working tree is clean. All changes committed.", "工作区干净，所有改动均已提交。"))

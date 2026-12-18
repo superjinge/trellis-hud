@@ -363,12 +363,31 @@ public enum SpecAndGitAnalyzer: Sendable {
     }
 
     /// Runs full git + spec governance analysis, identifying modified files with zero matching spec coverage.
+    /// When `gitPath` points to an existing task worktree directory, git status is captured from `gitPath`
+    /// while `.trellis/spec/` rules continue to load from `projectPath`.
     public static func analyzeGovernance(
         projectPath: String,
+        gitPath: String? = nil,
         referencedSpecPaths: [String] = [],
         timeoutSeconds: Double = 3.0
     ) -> SpecGovernanceReport {
-        let gitStatus = captureGitStatus(projectPath: projectPath, timeoutSeconds: timeoutSeconds)
+        let normalizedProject = ConfigStore.normalizePath(projectPath)
+        let effectiveGitPath: String
+        if let resolvedGit = ConfigStore.resolvePath(gitPath, relativeTo: normalizedProject) {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: resolvedGit, isDirectory: &isDir), isDir.boolValue {
+                effectiveGitPath = resolvedGit
+            } else {
+                effectiveGitPath = normalizedProject
+            }
+        } else {
+            effectiveGitPath = normalizedProject
+        }
+
+        var gitStatus = captureGitStatus(projectPath: effectiveGitPath, timeoutSeconds: timeoutSeconds)
+        if effectiveGitPath != normalizedProject && !gitStatus.isValidRepository {
+            gitStatus = captureGitStatus(projectPath: normalizedProject, timeoutSeconds: timeoutSeconds)
+        }
         let specs = scanSpecs(
             projectPath: projectPath,
             modifiedFiles: gitStatus.modifiedPaths,

@@ -197,7 +197,13 @@ public final class FSEventsWatcher: @unchecked Sendable {
         if path.contains("/.trellis/.runtime/sessions/") && path.hasSuffix(".json") {
             return true
         }
-        if path.hasSuffix("/.trellis/.current-task") || path.hasSuffix("/.trellis/config.yaml") {
+        if path.contains("/.trellis/workflows/") && path.hasSuffix(".md") {
+            return true
+        }
+        if path.hasSuffix("/.trellis/.current-task")
+            || path.hasSuffix("/.trellis/config.yaml")
+            || path.hasSuffix("/.trellis/workflow.md")
+            || path.hasSuffix("/.trellis/.developer") {
             return true
         }
         return false

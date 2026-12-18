@@ -1328,6 +1328,8 @@ public enum TrellisCoreTestRunner {
         try testSpecBudgetLimitsAndOversizedEvaluation()
         try testTrellisVersionDriftComparisonAndBannerExtraction()
         try testCLIResolverSemVerSortAndStrictConflictExtraction()
+        try testVerifyOnlyWorkflowPlanningStepsAndNoFalseContextWarning()
+        try testWorktreeGitSignalsAndGovernanceIntegration()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {
@@ -1541,6 +1543,358 @@ public enum TrellisCoreTestRunner {
             "extractCreatedNewFilePaths must strictly capture only *.new entries, got \(createdNew)"
         )
     }
+
+    public static func testVerifyOnlyWorkflowPlanningStepsAndNoFalseContextWarning() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-verify-only-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let workflowsDir = tmp.appendingPathComponent(".trellis/workflows", isDirectory: true)
+        let verifyTaskDir = tmp.appendingPathComponent(".trellis/tasks/12-18-e2e-verify", isDirectory: true)
+        let verifyNoPrdDir = tmp.appendingPathComponent(".trellis/tasks/12-18-e2e-noprd", isDirectory: true)
+        let reviewTaskDir = tmp.appendingPathComponent(".trellis/tasks/12-18-dev-task", isDirectory: true)
+        try FileManager.default.createDirectory(at: workflowsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: verifyTaskDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: verifyNoPrdDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: reviewTaskDir, withIntermediateDirectories: true)
+
+        let verifyOnlyMD = """
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create verification task `[required · once]`
+        - 1.1 Define verification checklist `[required · once]`
+        - 1.4 Activate task `[required · once]`
+        ### Phase 2: Verify
+        - 2.1 Execute E2E verification `[required · repeatable]`
+        - 2.2 Optional minor test-fixture / mock fix `[on demand]`
+        ### Phase 3: Finish
+        - 3.1 Capture test knowledge `[required · once]`
+        - 3.2 Archive & record session `[required · once]`
+        """
+        let reviewFirstMD = """
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]`
+        - 1.1 Requirement exploration `[required · repeatable]`
+        - 1.3 Configure context `[required · once]`
+        - 1.4 Activate task `[required · once]`
+        ### Phase 2: Execute
+        - 2.1 Implement `[required · repeatable]`
+        - 2.2a Expert code review `[required · repeatable]`
+        ### Phase 3: Finish
+        - 3.4 Commit changes `[required · once]`
+        """
+        try verifyOnlyMD.write(to: workflowsDir.appendingPathComponent("verify-only.md"), atomically: true, encoding: .utf8)
+        try reviewFirstMD.write(to: workflowsDir.appendingPathComponent("review-first.md"), atomically: true, encoding: .utf8)
+
+        let parsedVerify = WorkflowParser.parseWorkflow(
+            markdown: verifyOnlyMD,
+            workflowId: "verify-only",
+            sourcePath: ".trellis/workflows/verify-only.md"
+        )
+        let parsedReview = WorkflowParser.parseWorkflow(
+            markdown: reviewFirstMD,
+            workflowId: "review-first",
+            sourcePath: ".trellis/workflows/review-first.md"
+        )
+        try expect(parsedVerify.requiresContextCuration == false, "verify-only must not require context curation")
+        try expect(parsedVerify.phases[1].mappedPhase == .execute, "Phase 2: Verify must map to .execute")
+        try expect(parsedReview.requiresContextCuration == true, "review-first must require context curation")
+
+        // Fail-safe & untagged/optional 1.3 edge cases for requiresContextCuration
+        let untagged13Def = WorkflowParser.parseWorkflow(
+            markdown: """
+            ## Phase Index
+            ### Phase 1: Plan
+            - 1.0 Create task
+            - 1.3 Configure context
+            - 1.4 Activate task
+            """,
+            workflowId: "untagged",
+            sourcePath: ".trellis/workflows/untagged.md"
+        )
+        try expect(untagged13Def.requiresContextCuration == true, "Untagged 1.3 (.info) must require context curation")
+
+        let optional13Def = WorkflowParser.parseWorkflow(
+            markdown: """
+            ## Phase Index
+            ### Phase 1: Plan
+            - 1.0 Create task `[required · once]`
+            - 1.3 Configure context `[optional · once]`
+            - 1.4 Activate task `[required · once]`
+            """,
+            workflowId: "optional-13",
+            sourcePath: ".trellis/workflows/optional-13.md"
+        )
+        try expect(optional13Def.requiresContextCuration == false, "Optional 1.3 must not require context curation")
+
+        let emptyPlanDef = WorkflowDefinition(
+            id: "empty-plan",
+            sourcePath: ".trellis/workflows/empty-plan.md",
+            phases: [WorkflowPhaseDefinition(number: 1, title: "Plan", mappedPhase: .plan, steps: [])],
+            isParsedFromFile: true
+        )
+        try expect(emptyPlanDef.requiresContextCuration == true, "Empty Phase 1 must fail-safe to requiring context curation")
+
+        // Seed empty implement.jsonl / check.jsonl (as task.py create does when subagent platforms exist)
+        for dir in [verifyTaskDir, verifyNoPrdDir, reviewTaskDir] {
+            try "".write(to: dir.appendingPathComponent("implement.jsonl"), atomically: true, encoding: .utf8)
+            try "".write(to: dir.appendingPathComponent("check.jsonl"), atomically: true, encoding: .utf8)
+        }
+        try #"{"id":"e2e-verify","title":"E2E Verify","status":"planning","workflow":"verify-only"}"#
+            .write(to: verifyTaskDir.appendingPathComponent("task.json"), atomically: true, encoding: .utf8)
+        try "# E2E Checklist\n- [ ] AC1\n"
+            .write(to: verifyTaskDir.appendingPathComponent("prd.md"), atomically: true, encoding: .utf8)
+
+        try #"{"id":"e2e-noprd","title":"E2E No PRD","status":"planning","workflow":"verify-only"}"#
+            .write(to: verifyNoPrdDir.appendingPathComponent("task.json"), atomically: true, encoding: .utf8)
+
+        try #"{"id":"dev-task","title":"Dev Task","status":"planning","workflow":"review-first"}"#
+            .write(to: reviewTaskDir.appendingPathComponent("task.json"), atomically: true, encoding: .utf8)
+        try "# Dev PRD\n"
+            .write(to: reviewTaskDir.appendingPathComponent("prd.md"), atomically: true, encoding: .utf8)
+
+        let scanned = ProjectScanner.scanActiveTasks(projectPath: tmp.path)
+        guard let verifyTask = scanned.first(where: { $0.record.id == "e2e-verify" }),
+              let verifyNoPrd = scanned.first(where: { $0.record.id == "e2e-noprd" }),
+              let reviewTask = scanned.first(where: { $0.record.id == "dev-task" })
+        else {
+            throw Failure(message: "Missing scanned tasks")
+        }
+
+        try expect(verifyTask.phase == .plan, "verify-only planning task should be in .plan")
+        try expect(verifyTask.phaseWarning == nil, "verify-only with empty jsonl must not warn, got \(verifyTask.phaseWarning ?? "nil")")
+        let verifyStates = WorkflowParser.evaluateStepStates(for: verifyTask)
+        try expect(verifyStates["1.0"] == .done, "verify-only 1.0 should be done")
+        try expect(verifyStates["1.1"] == .done, "verify-only 1.1 should be done when prd.md exists")
+        try expect(verifyStates["1.4"] == .active, "verify-only 1.4 should be active even with empty jsonl, got \(String(describing: verifyStates["1.4"]))")
+
+        let noPrdStates = WorkflowParser.evaluateStepStates(for: verifyNoPrd)
+        try expect(noPrdStates["1.1"] == .active, "verify-only without prd.md should highlight 1.1")
+        try expect(noPrdStates["1.4"] == .pending, "verify-only without prd.md should keep 1.4 pending")
+
+        try expect(reviewTask.phase == .plan, "review-first planning task should be in .plan")
+        try expect(reviewTask.phaseWarning?.contains("implement.jsonl") == true, "review-first with empty jsonl must still warn")
+        let reviewStates = WorkflowParser.evaluateStepStates(for: reviewTask)
+        try expect(reviewStates["1.3"] == .active, "review-first 1.3 should be active")
+        try expect(reviewStates["1.4"] == .pending, "review-first 1.4 should wait for 1.3")
+    }
+
+    public static func testWorktreeGitSignalsAndGovernanceIntegration() throws {
+        // 1. Pure reducer: independent main repo vs worktree vs missing worktree
+        let mainPath = "/tmp/his_v5"
+        let wtPath = "/tmp/his_v5-worktrees/YHIS-2740"
+        let missingWtPath = "/tmp/his_v5-worktrees/YHIS-MISSING"
+
+        let mainDirtyGit = GitStatusSnapshot(
+            projectPath: mainPath,
+            branch: "dev_i18n",
+            changes: [GitFileChange(path: "main-only.txt", kind: .modified)]
+        )
+        let wtCleanGit = GitStatusSnapshot(
+            projectPath: wtPath,
+            branch: "feature/YHIS-2740",
+            isWorktree: true,
+            worktreePath: wtPath,
+            changes: []
+        )
+
+        let wtTask = TaskSnapshot(
+            projectName: "his_v5",
+            projectPath: mainPath,
+            dir: "12-17-yhis-2740",
+            record: TaskRecord(
+                id: "yhis-2740",
+                title: "YHIS-2740",
+                status: "in_progress",
+                branch: "feature/YHIS-2740",
+                baseBranch: "dev_i18n",
+                worktreePath: wtPath
+            ),
+            phase: .execute,
+            worktreeExists: true
+        )
+        let mainTask = TaskSnapshot(
+            projectName: "his_v5",
+            projectPath: mainPath,
+            dir: "12-17-main",
+            record: TaskRecord(
+                id: "main-task",
+                title: "Main Task",
+                status: "in_progress",
+                branch: "dev_i18n"
+            ),
+            phase: .execute
+        )
+        let missingWtTask = TaskSnapshot(
+            projectName: "his_v5",
+            projectPath: mainPath,
+            dir: "12-17-missing-wt",
+            record: TaskRecord(
+                id: "missing-wt",
+                title: "Missing WT",
+                status: "in_progress",
+                branch: "dev_i18n",
+                worktreePath: missingWtPath
+            ),
+            phase: .execute,
+            worktreeExists: false
+        )
+
+        let normWt = ConfigStore.normalizePath(wtPath)
+        let reduced = ProjectScanner.applyGitSignals(
+            to: [wtTask, mainTask, missingWtTask],
+            gitStatus: mainDirtyGit,
+            branchCommitCounts: ["\(normWt)::dev_i18n..feature/YHIS-2740": 2],
+            worktreeGitStatuses: [wtPath: wtCleanGit]
+        )
+        try expect(reduced[0].phase == .finish, "Clean committed worktree task must promote to .finish, got \(reduced[0].phase)")
+        try expect(reduced[0].isTaskBranchClean == true, "Worktree task should see clean worktree")
+        try expect(reduced[0].committedOnBranchCount == 2, "Worktree task should see 2 commits")
+        try expect(reduced[1].isTaskBranchClean == false, "Main checkout task should still see dirty main repo")
+        try expect(reduced[1].phase == .execute, "Dirty main task must remain in .execute")
+        try expect(reduced[2].isTaskBranchClean == nil, "Missing worktree task must not inherit main repo cleanliness")
+
+        // 2. Real git repo + linked git worktree end-to-end test
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-worktree-e2e-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let mainRepo = tmp.appendingPathComponent("main-repo", isDirectory: true)
+        let wtDir = tmp.appendingPathComponent("wt-feature", isDirectory: true)
+        try FileManager.default.createDirectory(at: mainRepo, withIntermediateDirectories: true)
+
+        func runGit(_ args: [String], cwd: String) throws {
+            let res = SubprocessRunner.run(executable: "/usr/bin/git", arguments: args, currentDirectory: cwd, timeoutSeconds: 5.0)
+            guard res.succeeded else {
+                throw Failure(message: "git \(args.joined(separator: " ")) failed: \(res.stderr)")
+            }
+        }
+
+        try runGit(["init", "-b", "main"], cwd: mainRepo.path)
+        try runGit(["config", "user.email", "test@example.com"], cwd: mainRepo.path)
+        try runGit(["config", "user.name", "Test User"], cwd: mainRepo.path)
+        let mainSrcDir = mainRepo.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: mainSrcDir, withIntermediateDirectories: true)
+        try "class OrderService {}\n".write(to: mainSrcDir.appendingPathComponent("OrderService.java"), atomically: true, encoding: .utf8)
+        try runGit(["add", "src/OrderService.java"], cwd: mainRepo.path)
+        try runGit(["commit", "-m", "initial"], cwd: mainRepo.path)
+        try runGit(["worktree", "add", "-b", "feature/wt-test", wtDir.path, "main"], cwd: mainRepo.path)
+
+        // Create .trellis/spec ONLY in mainRepo (gitignored/untracked, absent from linked worktree)
+        let specDir = mainRepo.appendingPathComponent(".trellis/spec/backend", isDirectory: true)
+        let taskDir = mainRepo.appendingPathComponent(".trellis/tasks/12-18-wt-task", isDirectory: true)
+        try FileManager.default.createDirectory(at: specDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
+        try """
+        ---
+        paths:
+          - src/**/*.java
+        ---
+        # Java Rules
+        Rule 1
+        Rule 2
+        Rule 3
+        Rule 4
+        Rule 5
+        """.write(to: specDir.appendingPathComponent("rules.md"), atomically: true, encoding: .utf8)
+
+        // Modify tracked file in linked worktree
+        let wtSrcDir = wtDir.appendingPathComponent("src", isDirectory: true)
+        try "class OrderService { void run() {} }\n".write(to: wtSrcDir.appendingPathComponent("OrderService.java"), atomically: true, encoding: .utf8)
+
+        let govDirty = SpecAndGitAnalyzer.analyzeGovernance(
+            projectPath: mainRepo.path,
+            gitPath: wtDir.path
+        )
+        try expect(govDirty.gitStatus.isWorktree == true, "Expected worktree git status")
+        try expect(govDirty.gitStatus.branch == "feature/wt-test", "Expected feature/wt-test branch, got \(govDirty.gitStatus.branch ?? "nil")")
+        try expect(govDirty.gitStatus.modifiedPaths.contains("src/OrderService.java"), "Expected worktree modified file")
+        try expect(govDirty.specs.count == 1, "Specs must still load from mainRepo/.trellis/spec")
+        try expect(
+            govDirty.specs[0].matchedModifiedFiles == ["src/OrderService.java"],
+            "Main repo specs must match worktree modified files, got \(govDirty.specs[0].matchedModifiedFiles)"
+        )
+
+        // Missing gitPath must safely fall back to mainRepo
+        let govFallback = SpecAndGitAnalyzer.analyzeGovernance(
+            projectPath: mainRepo.path,
+            gitPath: tmp.appendingPathComponent("does-not-exist").path
+        )
+        try expect(govFallback.gitStatus.branch == "main", "Missing gitPath should fall back to mainRepo")
+
+        // Existing non-git directory must NOT pretend to be a clean git repository; must fall back to mainRepo
+        let nonGitDir = tmp.appendingPathComponent("plain-notes-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: nonGitDir, withIntermediateDirectories: true)
+        let govNonGit = SpecAndGitAnalyzer.analyzeGovernance(
+            projectPath: mainRepo.path,
+            gitPath: nonGitDir.path
+        )
+        try expect(govNonGit.gitStatus.isValidRepository == true, "Fallback mainRepo must be a valid git repository")
+        try expect(govNonGit.gitStatus.branch == "main", "Non-git worktree path should fall back to mainRepo, got \(govNonGit.gitStatus.branch ?? "nil")")
+        try expect(
+            govNonGit.gitStatus.projectPath == ConfigStore.normalizePath(mainRepo.path),
+            "Non-git fallback should report mainRepo path, got \(govNonGit.gitStatus.projectPath)"
+        )
+
+        let nonGitTask = TaskSnapshot(
+            projectName: "main-repo",
+            projectPath: mainRepo.path,
+            dir: "12-18-non-git-wt",
+            record: TaskRecord(
+                id: "non-git-wt",
+                title: "Non-Git WT",
+                status: "in_progress",
+                worktreePath: nonGitDir.path,
+                commit: "abc1234"
+            ),
+            phase: .execute,
+            worktreeExists: true
+        )
+        let nonGitEnriched = ProjectScanner.enrichTasksWithGit([nonGitTask], gitStatus: govNonGit.gitStatus, projectPath: mainRepo.path)
+        try expect(nonGitEnriched[0].isTaskBranchClean == nil, "Non-git worktree must leave isTaskBranchClean nil, not falsely clean")
+
+        // Verify applyGitSignals directly ignores an invalid non-git GitStatusSnapshot
+        let invalidSnapshot = GitStatusSnapshot(projectPath: nonGitDir.path)
+        try expect(invalidSnapshot.isValidRepository == false, "Empty GitStatusSnapshot without branch/detached HEAD must be invalid")
+        let directApplied = ProjectScanner.applyGitSignals(
+            to: [nonGitTask],
+            gitStatus: govNonGit.gitStatus,
+            worktreeGitStatuses: [nonGitDir.path: invalidSnapshot]
+        )
+        try expect(directApplied[0].isTaskBranchClean == nil, "applyGitSignals must ignore invalid non-git snapshot")
+
+        // Commit in worktree while leaving mainRepo dirty on main
+        try runGit(["add", "src/OrderService.java"], cwd: wtDir.path)
+        try runGit(["commit", "-m", "feat: add order service"], cwd: wtDir.path)
+        try "dirty\n".write(to: mainRepo.appendingPathComponent("dirty-main.txt"), atomically: true, encoding: .utf8)
+
+        // Task uses relative worktree_path `../wt-feature`
+        try """
+        {
+          "id": "wt-task",
+          "title": "Worktree Task",
+          "status": "in_progress",
+          "branch": "feature/wt-test",
+          "base_branch": "main",
+          "worktree_path": "../wt-feature"
+        }
+        """.write(to: taskDir.appendingPathComponent("task.json"), atomically: true, encoding: .utf8)
+
+        let scanned = ProjectScanner.scanActiveTasks(projectPath: mainRepo.path)
+        try expect(scanned.count == 1, "Expected 1 scanned worktree task")
+        try expect(scanned[0].worktreeExists == true, "Relative worktree_path must resolve as existing")
+        try expect(
+            scanned[0].existingWorktreePath == ConfigStore.normalizePath(wtDir.path),
+            "existingWorktreePath mismatch: \(scanned[0].existingWorktreePath ?? "nil")"
+        )
+
+        let mainStatus = SpecAndGitAnalyzer.captureGitStatus(projectPath: mainRepo.path)
+        let enriched = ProjectScanner.enrichTasksWithGit(scanned, gitStatus: mainStatus, projectPath: mainRepo.path)
+        try expect(enriched[0].committedOnBranchCount == 1, "Expected 1 commit ahead on worktree branch, got \(enriched[0].committedOnBranchCount)")
+        try expect(enriched[0].isTaskBranchClean == true, "Expected clean worktree branch even when main repo is dirty")
+        try expect(enriched[0].phase == .finish, "Clean committed worktree task should promote to .finish, got \(enriched[0].phase)")
+    }
 }
 
 #if canImport(Testing)
@@ -1674,5 +2028,13 @@ public enum TrellisCoreTestRunner {
 
 @Test func cliResolverSemVerSortAndStrictConflictExtraction() throws {
     try TrellisCoreTestRunner.testCLIResolverSemVerSortAndStrictConflictExtraction()
+}
+
+@Test func verifyOnlyWorkflowPlanningStepsAndNoFalseContextWarning() throws {
+    try TrellisCoreTestRunner.testVerifyOnlyWorkflowPlanningStepsAndNoFalseContextWarning()
+}
+
+@Test func worktreeGitSignalsAndGovernanceIntegration() throws {
+    try TrellisCoreTestRunner.testWorktreeGitSignalsAndGovernanceIntegration()
 }
 #endif

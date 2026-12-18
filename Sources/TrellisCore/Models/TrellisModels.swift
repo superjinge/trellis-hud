@@ -573,6 +573,19 @@ public struct WorkflowDefinition: Sendable, Codable, Equatable, Hashable {
     public var isParsedFromFile: Bool
     public var warning: String?
 
+    /// Returns `true` when Phase 1 (`.plan`) requires context curation (`1.3`).
+    /// Fails safe to `true` if Phase 1 has no parsed steps; treats untagged `.info` step `1.3` as required
+    /// and only returns `false` when Phase 1 has parsed steps and omits `1.3` (or marks it optional/on-demand).
+    public var requiresContextCuration: Bool {
+        let planSteps = phases
+            .filter { $0.mappedPhase == .plan }
+            .flatMap(\.steps)
+        guard !planSteps.isEmpty else { return true }
+        return planSteps.contains {
+            $0.id.lowercased() == "1.3" && $0.requirement != .optional && $0.requirement != .onDemand
+        }
+    }
+
     public init(
         id: String? = nil,
         sourcePath: String = ".trellis/workflow.md",
@@ -717,6 +730,10 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
     public var workflowDefinition: WorkflowDefinition
     public var committedOnBranchCount: Int
     public var isTaskBranchClean: Bool?
+    /// Normalized absolute path for `record.worktreePath` (resolved once off the UI render path).
+    public var resolvedWorktreePath: String?
+    /// Whether `resolvedWorktreePath` exists on disk as a directory (`nil` when no worktree is configured).
+    public var worktreeExists: Bool?
     public var checklist: [ChecklistItem]
     public var progress: Double
     public var artifacts: TaskArtifacts
@@ -741,6 +758,12 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
         return ConfigStore.normalizePath(joined)
     }
 
+    /// Normalized worktree path only when verified to exist on disk during scanning.
+    public var existingWorktreePath: String? {
+        guard worktreeExists == true else { return nil }
+        return resolvedWorktreePath
+    }
+
     public init(
         projectName: String,
         projectPath: String,
@@ -752,6 +775,8 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
         workflowDefinition: WorkflowDefinition = .canonicalFallback,
         committedOnBranchCount: Int = 0,
         isTaskBranchClean: Bool? = nil,
+        resolvedWorktreePath: String? = nil,
+        worktreeExists: Bool? = nil,
         checklist: [ChecklistItem] = [],
         progress: Double = 0.0,
         artifacts: TaskArtifacts = TaskArtifacts(),
@@ -770,6 +795,8 @@ public struct TaskSnapshot: Sendable, Codable, Equatable, Identifiable, Hashable
         self.workflowDefinition = workflowDefinition
         self.committedOnBranchCount = committedOnBranchCount
         self.isTaskBranchClean = isTaskBranchClean
+        self.resolvedWorktreePath = resolvedWorktreePath ?? ConfigStore.resolvePath(record.worktreePath, relativeTo: projectPath)
+        self.worktreeExists = worktreeExists
         self.checklist = checklist
         self.progress = progress
         self.artifacts = artifacts

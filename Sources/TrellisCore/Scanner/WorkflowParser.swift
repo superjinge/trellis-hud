@@ -269,7 +269,9 @@ public enum WorkflowParser: Sendable {
             // Current phase step-by-step evaluation
             switch mapped {
             case .plan:
-                let needsContextCuration = (task.artifacts.hasImplContextManifest || task.artifacts.hasCheckContextManifest)
+                let requiresContext = task.workflowDefinition.requiresContextCuration
+                let needsContextCuration = requiresContext
+                    && (task.artifacts.hasImplContextManifest || task.artifacts.hasCheckContextManifest)
                     && (task.artifacts.implContextCount == 0 || task.artifacts.checkContextCount == 0)
                 let contextReady = task.artifacts.implContextCount > 0 && task.artifacts.checkContextCount > 0
 
@@ -490,7 +492,8 @@ public enum WorkflowParser: Sendable {
     private static func mapToWorkflowPhase(number: Int, title: String) -> WorkflowPhase {
         let lower = title.lowercased()
         if lower.contains("plan") || lower.contains("规划") { return .plan }
-        if lower.contains("exec") || lower.contains("impl") || lower.contains("执行") || lower.contains("实施") {
+        if lower.contains("exec") || lower.contains("impl") || lower.contains("verif")
+            || lower.contains("执行") || lower.contains("实施") || lower.contains("验证") {
             return .execute
         }
         if lower.contains("finish") || lower.contains("wrap") || lower.contains("收尾") || lower.contains("完成") {

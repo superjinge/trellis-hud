@@ -290,13 +290,53 @@ public enum ProjectScanner: Sendable {
     }
 
     /// Enriches active task snapshots with durable Git branch commit & cleanliness signals
-    /// without slowing down `discoverProjects` or pure filesystem scans.
+    /// (including per-task `worktree_path` checkouts) without slowing down `discoverProjects`
+    /// or pure filesystem scans.
     public static func enrichTasksWithGit(
         _ tasks: [TaskSnapshot],
         gitStatus: GitStatusSnapshot?,
         projectPath: String
     ) -> [TaskSnapshot] {
-        guard let gitStatus else { return tasks }
+        guard !tasks.isEmpty else { return tasks }
+        let hasActiveWorktree = tasks.contains { !$0.archived && $0.resolvedWorktreePath != nil }
+        guard gitStatus != nil || hasActiveWorktree else { return tasks }
+
+        let normalizedProject = ConfigStore.normalizePath(projectPath)
+        var gitStatusByPath: [String: GitStatusSnapshot] = [:]
+        if let gitStatus, gitStatus.isValidRepository {
+            gitStatusByPath[ConfigStore.normalizePath(gitStatus.projectPath)] = gitStatus
+        }
+
+        // Capture main repo git status if any active task targets the main checkout and we only scanned a worktree.
+        let needsMainGitStatus = tasks.contains { task in
+            guard !task.archived else { return false }
+            guard let wt = task.resolvedWorktreePath else { return true }
+            return wt == normalizedProject
+        }
+        var mainGitStatus = gitStatusByPath[normalizedProject]
+        if mainGitStatus == nil && needsMainGitStatus {
+            let captured = SpecAndGitAnalyzer.captureGitStatus(projectPath: normalizedProject)
+            if captured.isValidRepository {
+                mainGitStatus = captured
+                gitStatusByPath[normalizedProject] = captured
+            }
+        }
+
+        // Capture git status once per distinct existing active-task worktree (ignoring non-git directories).
+        let fm = FileManager.default
+        for task in tasks where !task.archived {
+            guard let wtPath = task.resolvedWorktreePath,
+                  wtPath != normalizedProject,
+                  gitStatusByPath[wtPath] == nil
+            else { continue }
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: wtPath, isDirectory: &isDir), isDir.boolValue {
+                let captured = SpecAndGitAnalyzer.captureGitStatus(projectPath: wtPath)
+                if captured.isValidRepository {
+                    gitStatusByPath[wtPath] = captured
+                }
+            }
+        }
 
         var branchCommitCounts: [String: Int] = [:]
         for task in tasks where !task.archived && task.record.status.lowercased() == "in_progress" {
@@ -306,10 +346,16 @@ public enum ProjectScanner: Sendable {
 
             let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let baseBranch, !baseBranch.isEmpty, baseBranch != branch {
-                let cacheKey = "\(baseBranch)..\(branch)"
+                let effectiveGitDir: String
+                if let wtPath = task.resolvedWorktreePath, gitStatusByPath[wtPath] != nil {
+                    effectiveGitDir = wtPath
+                } else {
+                    effectiveGitDir = normalizedProject
+                }
+                let cacheKey = "\(effectiveGitDir)::\(baseBranch)..\(branch)"
                 if branchCommitCounts[cacheKey] == nil {
                     if let count = SpecAndGitAnalyzer.countCommitsAhead(
-                        projectPath: projectPath,
+                        projectPath: effectiveGitDir,
                         baseBranch: baseBranch,
                         branch: branch
                     ) {
@@ -321,25 +367,63 @@ public enum ProjectScanner: Sendable {
 
         return applyGitSignals(
             to: tasks,
-            gitStatus: gitStatus,
-            branchCommitCounts: branchCommitCounts
+            gitStatus: mainGitStatus ?? gitStatus,
+            branchCommitCounts: branchCommitCounts,
+            worktreeGitStatuses: gitStatusByPath
         )
     }
 
-    /// Pure, deterministic reducer that combines scanned tasks with `gitStatus` and precomputed
-    /// `base..branch` commit counts to refine `committedOnBranchCount`, `isTaskBranchClean`, and `phase`.
+    /// Pure, deterministic reducer that combines scanned tasks with `gitStatus`, optional per-worktree
+    /// `worktreeGitStatuses`, and precomputed `base..branch` commit counts to refine
+    /// `committedOnBranchCount`, `isTaskBranchClean`, and `phase`.
     public static func applyGitSignals(
         to tasks: [TaskSnapshot],
         gitStatus: GitStatusSnapshot?,
-        branchCommitCounts: [String: Int] = [:]
+        branchCommitCounts: [String: Int] = [:],
+        worktreeGitStatuses: [String: GitStatusSnapshot] = [:]
     ) -> [TaskSnapshot] {
-        guard let gitStatus else { return tasks }
-        let currentBranch = gitStatus.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard gitStatus != nil || !worktreeGitStatuses.isEmpty else { return tasks }
+
+        var normalizedWorktrees: [String: GitStatusSnapshot] = [:]
+        for (rawKey, snapshot) in worktreeGitStatuses {
+            normalizedWorktrees[ConfigStore.normalizePath(rawKey)] = snapshot
+            let snapshotKey = ConfigStore.normalizePath(snapshot.projectPath)
+            if normalizedWorktrees[snapshotKey] == nil {
+                normalizedWorktrees[snapshotKey] = snapshot
+            }
+        }
+        let normalizedMainGitPath = gitStatus.map { ConfigStore.normalizePath($0.projectPath) }
 
         return tasks.map { task in
             guard !task.archived else { return task }
             var updated = task
 
+            let taskProject = ConfigStore.normalizePath(task.projectPath)
+            let resolvedWT = task.resolvedWorktreePath
+
+            let effectiveGit: GitStatusSnapshot?
+            if let wtPath = resolvedWT {
+                if let wtGit = normalizedWorktrees[wtPath] {
+                    effectiveGit = wtGit
+                } else if let gs = gitStatus, normalizedMainGitPath == wtPath {
+                    effectiveGit = gs
+                } else {
+                    // Task declares a dedicated worktree that is unavailable; do not leak main repo status.
+                    effectiveGit = nil
+                }
+            } else {
+                if let gs = gitStatus, normalizedMainGitPath == taskProject {
+                    effectiveGit = gs
+                } else if let mainGit = normalizedWorktrees[taskProject] {
+                    effectiveGit = mainGit
+                } else if normalizedWorktrees.isEmpty {
+                    effectiveGit = gitStatus
+                } else {
+                    effectiveGit = nil
+                }
+            }
+
+            let currentBranch = effectiveGit?.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
             let taskBranch = task.record.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
             let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
             let isOnTaskBranch: Bool
@@ -349,25 +433,31 @@ public enum ProjectScanner: Sendable {
                 isOnTaskBranch = false
             }
 
-            if isOnTaskBranch {
-                updated.isTaskBranchClean = gitStatus.isClean
-            } else if taskBranch == nil || taskBranch?.isEmpty == true {
+            if isOnTaskBranch, let effectiveGit, effectiveGit.isValidRepository {
+                updated.isTaskBranchClean = effectiveGit.isClean
+            } else if (taskBranch == nil || taskBranch?.isEmpty == true), let effectiveGit, effectiveGit.isValidRepository {
                 // Only inspect working tree cleanliness for commit-pinned tasks when branch isn't set
                 if !(task.record.commit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
-                    updated.isTaskBranchClean = gitStatus.isClean
+                    updated.isTaskBranchClean = effectiveGit.isClean
                 }
             }
 
             if let taskBranch, !taskBranch.isEmpty {
                 if let baseBranch, !baseBranch.isEmpty, baseBranch != taskBranch {
-                    if let count = branchCommitCounts["\(baseBranch)..\(taskBranch)"] {
+                    let rangeKey = "\(baseBranch)..\(taskBranch)"
+                    let effectiveDir = effectiveGit.map { ConfigStore.normalizePath($0.projectPath) }
+                    let count = effectiveDir.flatMap { branchCommitCounts["\($0)::\(rangeKey)"] }
+                        ?? branchCommitCounts["\(taskProject)::\(rangeKey)"]
+                        ?? branchCommitCounts[rangeKey]
+                    if let count {
                         updated.committedOnBranchCount = count
                     }
                 } else if isOnTaskBranch,
-                          let upstream = gitStatus.upstream,
+                          let effectiveGit,
+                          let upstream = effectiveGit.upstream,
                           !upstream.hasSuffix("/\(taskBranch)"),
-                          gitStatus.ahead > 0 {
-                    updated.committedOnBranchCount = gitStatus.ahead
+                          effectiveGit.ahead > 0 {
+                    updated.committedOnBranchCount = effectiveGit.ahead
                 }
             }
 
@@ -379,7 +469,8 @@ public enum ProjectScanner: Sendable {
                 recordCommit: updated.record.commit,
                 committedOnBranchCount: updated.committedOnBranchCount,
                 isTaskBranchClean: updated.isTaskBranchClean,
-                workflowWarning: updated.workflowDefinition.warning
+                workflowWarning: updated.workflowDefinition.warning,
+                requiresContextCuration: updated.workflowDefinition.requiresContextCuration
             )
             updated.phase = newPhase
             updated.phaseWarning = newWarning
@@ -521,8 +612,18 @@ public enum ProjectScanner: Sendable {
             recordCommit: record.commit,
             committedOnBranchCount: 0,
             isTaskBranchClean: nil,
-            workflowWarning: workflowWarning
+            workflowWarning: workflowWarning,
+            requiresContextCuration: workflowDef.requiresContextCuration
         )
+
+        let resolvedWT = ConfigStore.resolvePath(record.worktreePath, relativeTo: projectPath)
+        let worktreeExists: Bool?
+        if let resolvedWT {
+            var wtIsDir: ObjCBool = false
+            worktreeExists = FileManager.default.fileExists(atPath: resolvedWT, isDirectory: &wtIsDir) && wtIsDir.boolValue
+        } else {
+            worktreeExists = nil
+        }
 
         let progress = computeHonestProgress(
             status: record.status,
@@ -545,6 +646,8 @@ public enum ProjectScanner: Sendable {
             workflowDefinition: workflowDef,
             committedOnBranchCount: 0,
             isTaskBranchClean: nil,
+            resolvedWorktreePath: resolvedWT,
+            worktreeExists: worktreeExists,
             checklist: checklist,
             progress: progress,
             artifacts: artifacts,
@@ -698,7 +801,8 @@ public enum ProjectScanner: Sendable {
         recordCommit: String? = nil,
         committedOnBranchCount: Int = 0,
         isTaskBranchClean: Bool? = nil,
-        workflowWarning: String? = nil
+        workflowWarning: String? = nil,
+        requiresContextCuration: Bool = true
     ) -> (WorkflowPhase, String?) {
         let normalized = status.lowercased()
         if archived {
@@ -730,13 +834,15 @@ public enum ProjectScanner: Sendable {
         if !artifacts.hasPrd {
             return (.plan, workflowWarning)
         }
-        let hasManifests = artifacts.hasImplContextManifest || artifacts.hasCheckContextManifest
-        if hasManifests && (artifacts.implContextCount == 0 || artifacts.checkContextCount == 0) {
-            let manifestWarning = "Context manifests (implement.jsonl / check.jsonl) have no real entries"
-            if let workflowWarning {
-                return (.plan, "\(workflowWarning); \(manifestWarning)")
+        if requiresContextCuration {
+            let hasManifests = artifacts.hasImplContextManifest || artifacts.hasCheckContextManifest
+            if hasManifests && (artifacts.implContextCount == 0 || artifacts.checkContextCount == 0) {
+                let manifestWarning = "Context manifests (implement.jsonl / check.jsonl) have no real entries"
+                if let workflowWarning {
+                    return (.plan, "\(workflowWarning); \(manifestWarning)")
+                }
+                return (.plan, manifestWarning)
             }
-            return (.plan, manifestWarning)
         }
         return (.plan, workflowWarning)
     }
