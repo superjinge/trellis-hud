@@ -627,6 +627,37 @@ public enum TrellisCoreTestRunner {
             ) == nil,
             "Invalid workflow ids must be rejected"
         )
+
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-hud-wf-\(UUID().uuidString)")
+        let trellisDir = tmp.appendingPathComponent(".trellis")
+        try fm.createDirectory(at: trellisDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let cfgPath = trellisDir.appendingPathComponent("config.yaml")
+
+        try "default_workflow: tdd # team default\n".write(to: cfgPath, atomically: true, encoding: .utf8)
+        try expect(
+            ProjectScanner.readConfigDefaultWorkflow(projectPath: tmp.path) == "tdd",
+            "Inline comment should be stripped from unquoted default_workflow"
+        )
+
+        try "default_workflow: \"deep-craft\" # quoted with comment\n".write(to: cfgPath, atomically: true, encoding: .utf8)
+        try expect(
+            ProjectScanner.readConfigDefaultWorkflow(projectPath: tmp.path) == "deep-craft",
+            "Inline comment should be stripped from quoted default_workflow"
+        )
+
+        try "default_workflow: # comment only\n".write(to: cfgPath, atomically: true, encoding: .utf8)
+        try expect(
+            ProjectScanner.readConfigDefaultWorkflow(projectPath: tmp.path) == nil,
+            "Comment-only default_workflow should resolve to nil"
+        )
+
+        try "default_workflow: bad#id\n".write(to: cfgPath, atomically: true, encoding: .utf8)
+        try expect(
+            ProjectScanner.readConfigDefaultWorkflow(projectPath: tmp.path) == nil,
+            "Unspaced # in workflow id should be rejected"
+        )
     }
 
     public static func testEdgePillStaysOnPanelScreen() throws {

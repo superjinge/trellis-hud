@@ -917,14 +917,24 @@ public enum ProjectScanner: Sendable {
         return nil
     }
 
-    private static func readConfigDefaultWorkflow(projectPath: String) -> String? {
+    static func readConfigDefaultWorkflow(projectPath: String) -> String? {
         let configFile = (projectPath as NSString).appendingPathComponent(".trellis/config.yaml")
         guard let content = try? String(contentsOfFile: configFile, encoding: .utf8) else { return nil }
         for line in content.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("#") { continue }
             if trimmed.hasPrefix("default_workflow:") {
-                let raw = String(trimmed.dropFirst("default_workflow:".count))
+                let valuePart = String(trimmed.dropFirst("default_workflow:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                let uncommented: String
+                if valuePart.hasPrefix("#") {
+                    uncommented = ""
+                } else if let range = valuePart.range(of: #"\s+#"#, options: .regularExpression) {
+                    uncommented = String(valuePart[..<range.lowerBound])
+                } else {
+                    uncommented = valuePart
+                }
+                let raw = uncommented
                     .trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'"))
                 if WorkflowParser.isValidWorkflowId(raw) { return raw }
             }
