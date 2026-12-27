@@ -208,41 +208,106 @@ public struct TaskActionRunner: Sendable {
 
     // MARK: - Spec Health & Safe Trellis Upgrade Actions
 
-    /// Runs `python3 .trellis/scripts/task.py spec-check` for the given project.
-    public func runSpecCheck(projectPath: String) async -> ActionResult {
+    /// Runs `python3 .trellis/scripts/task.py spec-check [--drift]` for the given project,
+    /// falling back automatically to `spec-check` if an older `task.py` rejects `--drift`.
+    public func runSpecCheck(projectPath: String, checkDrift: Bool = true) async -> ActionResult {
         let start = Date()
         let normalized = ConfigStore.normalizePath(projectPath)
-        let scriptPath = URL(fileURLWithPath: normalized).appendingPathComponent(".trellis/scripts/task.py").path
-        guard FileManager.default.fileExists(atPath: scriptPath) else {
-            return ActionResult(
-                success: false,
-                action: .specCheck,
-                exitCode: 1,
-                message: "Missing .trellis/scripts/task.py in project",
-                durationMs: Int(Date().timeIntervalSince(start) * 1000)
-            )
+        guard let scriptPath = projectTaskScriptPath(normalizedProjectPath: normalized) else {
+            return missingTaskScriptResult(action: .specCheck, start: start)
+        }
+        let python = Self.resolvePythonCommand()
+        let env = Self.augmentedEnvironment()
+
+        var result = await Self.runProcess(
+            action: .specCheck,
+            executable: python,
+            arguments: checkDrift ? [scriptPath, "spec-check", "--drift"] : [scriptPath, "spec-check"],
+            cwd: normalized,
+            environment: env,
+            timeoutSeconds: 15.0
+        )
+        if checkDrift && !result.success {
+            let combined = "\(result.stdout)\n\(result.stderr)\n\(result.message)"
+            let lower = combined.lowercased()
+            let driftUnsupported = Self.isUnrecognizedArgumentsError(combined)
+                || (lower.contains("--drift") && (lower.contains("unrecognized") || lower.contains("unknown")))
+            if driftUnsupported {
+                result = await Self.runProcess(
+                    action: .specCheck,
+                    executable: python,
+                    arguments: [scriptPath, "spec-check"],
+                    cwd: normalized,
+                    environment: env,
+                    timeoutSeconds: 15.0
+                )
+            }
+        }
+        return mapUnsupportedSubcommand(
+            result,
+            action: .specCheck,
+            subcommand: "spec-check",
+            upgradeMessage: "This workspace's task.py predates spec-check — run Trellis Update first."
+        )
+    }
+
+    /// Runs `python3 .trellis/scripts/task.py workflow-check` for the given project.
+    public func runWorkflowCheck(projectPath: String) async -> ActionResult {
+        let start = Date()
+        let normalized = ConfigStore.normalizePath(projectPath)
+        guard let scriptPath = projectTaskScriptPath(normalizedProjectPath: normalized) else {
+            return missingTaskScriptResult(action: .workflowCheck, start: start)
         }
         let result = await Self.runProcess(
-            action: .specCheck,
+            action: .workflowCheck,
             executable: Self.resolvePythonCommand(),
-            arguments: [scriptPath, "spec-check"],
+            arguments: [scriptPath, "workflow-check"],
             cwd: normalized,
             environment: Self.augmentedEnvironment(),
             timeoutSeconds: 15.0
         )
-        if !result.success {
-            let combined = "\(result.stdout)\n\(result.stderr)\n\(result.message)".lowercased()
-            if combined.contains("invalid choice: 'spec-check'") || combined.contains("unrecognized arguments") {
-                return ActionResult(
-                    success: false,
-                    action: .specCheck,
-                    exitCode: result.exitCode,
-                    stdout: result.stdout,
-                    stderr: result.stderr,
-                    message: "This workspace's task.py predates spec-check — run Trellis Update first.",
-                    durationMs: result.durationMs
-                )
-            }
+        return mapUnsupportedSubcommand(
+            result,
+            action: .workflowCheck,
+            subcommand: "workflow-check",
+            upgradeMessage: "This workspace's task.py predates workflow-check — run Trellis Update first."
+        )
+    }
+
+    private func projectTaskScriptPath(normalizedProjectPath: String) -> String? {
+        let scriptPath = URL(fileURLWithPath: normalizedProjectPath)
+            .appendingPathComponent(".trellis/scripts/task.py").path
+        return FileManager.default.fileExists(atPath: scriptPath) ? scriptPath : nil
+    }
+
+    private func missingTaskScriptResult(action: ActionKind, start: Date) -> ActionResult {
+        ActionResult(
+            success: false,
+            action: action,
+            exitCode: 1,
+            message: "Missing .trellis/scripts/task.py in project",
+            durationMs: Int(Date().timeIntervalSince(start) * 1000)
+        )
+    }
+
+    private func mapUnsupportedSubcommand(
+        _ result: ActionResult,
+        action: ActionKind,
+        subcommand: String,
+        upgradeMessage: String
+    ) -> ActionResult {
+        guard !result.success else { return result }
+        let combined = "\(result.stdout)\n\(result.stderr)\n\(result.message)".lowercased()
+        if combined.contains("invalid choice: '\(subcommand)'") || combined.contains("unrecognized arguments") {
+            return ActionResult(
+                success: false,
+                action: action,
+                exitCode: result.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                message: upgradeMessage,
+                durationMs: result.durationMs
+            )
         }
         return result
     }

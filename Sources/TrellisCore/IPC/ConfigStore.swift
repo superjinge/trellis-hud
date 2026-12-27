@@ -149,7 +149,9 @@ public struct ConfigStore: Sendable {
 
     @discardableResult
     public func registerDynamicProject(_ path: String) throws -> Bool {
-        let normalized = Self.normalizePath(path)
+        let normalizedInput = Self.normalizePath(path)
+        let resolvedRoot = WorktreeResolver.resolveTrellisProject(for: normalizedInput)?.trellisRoot ?? normalizedInput
+        let normalized = Self.normalizePath(resolvedRoot)
         let tasksDir = URL(fileURLWithPath: normalized).appendingPathComponent(".trellis/tasks", isDirectory: true)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: tasksDir.path, isDirectory: &isDir), isDir.boolValue else {

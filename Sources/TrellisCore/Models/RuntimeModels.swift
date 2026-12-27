@@ -105,6 +105,8 @@ public enum TrellisAction: String, Sendable, Codable, Equatable, Hashable, CaseI
     case breakLoop = "break_loop"
     case updateSpec = "update_spec"
     case archive
+    case decompose
+    case swarm
 }
 
 // MARK: - Tool Input & Wire-Compatible Hook Event

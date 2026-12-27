@@ -52,8 +52,9 @@ public enum ProjectScanner: Sendable {
                 let tasksDir = (current.path as NSString).appendingPathComponent(".trellis/tasks")
                 var tasksIsDir: ObjCBool = false
                 if fm.fileExists(atPath: tasksDir, isDirectory: &tasksIsDir), tasksIsDir.boolValue {
-                    if seenProjects.insert(current.path).inserted {
-                        discovered.append(scanProjectInfo(projectPath: current.path))
+                    let resolvedRoot = WorktreeResolver.resolveTrellisProject(for: current.path)?.trellisRoot ?? current.path
+                    if seenProjects.insert(resolvedRoot).inserted {
+                        discovered.append(scanProjectInfo(projectPath: resolvedRoot))
                     }
                 }
 

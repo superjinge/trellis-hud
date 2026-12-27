@@ -105,8 +105,8 @@ struct DocsSpecTabView: View {
                     .controlSize(.small)
                     .disabled(store.isRunningSpecCheck || store.selectedProject == nil)
                     .help(l10n.t(
-                        "Run task.py spec-check for sizes, broken links, orphans, and dead globs",
-                        "运行 task.py spec-check 检查体积预算、断链、孤儿文档与死 glob"
+                        "Run task.py spec-check --drift for sizes, broken links, orphans, dead globs, and spec drift (falls back on older task.py)",
+                        "运行 task.py spec-check --drift 检查体积预算、断链、孤儿文档、死 glob 与规范漂移（旧版 task.py 自动降级兼容）"
                     ))
 
                     if oversized > 0 || softOversized > 0 || store.specCheckResult != nil {

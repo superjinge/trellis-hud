@@ -331,6 +331,7 @@ public enum ActionKind: String, Sendable, Codable, Equatable, Hashable {
     case start
     case archive
     case specCheck
+    case workflowCheck
     case trellisUpdateDryRun
     case trellisUpdateSafe
     case trellisUpdateCreateNew

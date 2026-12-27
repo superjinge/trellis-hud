@@ -77,6 +77,11 @@ struct FlowTabView: View {
         let stepStates = WorkflowParser.evaluateStepStates(for: task)
         let activePhaseDef = phases.first(where: { $0.mappedPhase == task.phase }) ?? phases.last
         let inspectedPhaseDef = inspectedPhaseId.flatMap { id in phases.first(where: { $0.id == id }) } ?? activePhaseDef
+        let displayStatus = TaskHierarchy.displayStatus(for: task, allTasks: store.allProjectTasks)
+        let isChildDrivenActive = displayStatus == "active" && task.record.status.lowercased() == "planning"
+        let parentTask = TaskHierarchy.parentTask(for: task, in: store.allProjectTasks)
+        let childTasks = TaskHierarchy.childTasks(for: task, in: store.allProjectTasks)
+        let childrenProgress = TaskHierarchy.childrenProgress(for: task, in: store.allProjectTasks)
 
         return WorkbenchCard(
             title: l10n.t("Workflow Pipeline", "工作流阶段"),
@@ -84,8 +89,18 @@ struct FlowTabView: View {
         ) {
             HStack(spacing: 6) {
                 StatusPill(text: task.record.priority, color: priorityColor(task.record.priority))
-                StatusPill(text: task.record.status, color: task.isDone ? .green : .blue)
+                StatusPill(
+                    text: displayStatus,
+                    color: task.isDone ? .green : (isChildDrivenActive ? .teal : .blue)
+                )
+                .help(isChildDrivenActive
+                    ? l10n.t(
+                        "Displayed as active because child tasks are active or completed (stored status: planning)",
+                        "因存在进行中或已完成的子任务而显示为 active（原始状态：planning）"
+                    )
+                    : l10n.t("Task status: \(displayStatus)", "任务状态：\(displayStatus)"))
                 workflowSourcePill(task: task, l10n: l10n)
+                workflowCheckButton(l10n: l10n)
                 if let pkg = task.record.package, !pkg.isEmpty {
                     StatusPill(text: pkg, color: .secondary)
                 }
@@ -186,6 +201,15 @@ struct FlowTabView: View {
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
             }
 
+            if parentTask != nil || !childTasks.isEmpty {
+                taskHierarchyBar(
+                    parent: parentTask,
+                    children: childTasks,
+                    progress: childrenProgress,
+                    l10n: l10n
+                )
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     artifactChip(l10n.t("PRD", "需求 PRD"), ready: task.artifacts.hasPrd)
@@ -258,6 +282,145 @@ struct FlowTabView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func workflowCheckButton(l10n: L10n) -> some View {
+        let isRunning = store.runningAction == .workflowCheck
+        Button {
+            store.runWorkflowCheck()
+        } label: {
+            HStack(spacing: 3) {
+                if isRunning {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "checkmark.seal")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(isRunning ? Color.teal : Color.secondary)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background((isRunning ? Color.teal : Color.secondary).opacity(0.15), in: Capsule())
+        }
+        .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+        .disabled(store.selectedProject == nil || store.runningAction != nil)
+        .help(l10n.t(
+            "Run task.py workflow-check to validate W01-W08 workflow contracts",
+            "运行 task.py workflow-check 校验 W01-W08 工作流契约"
+        ))
+    }
+
+    @ViewBuilder
+    private func taskHierarchyBar(
+        parent: TaskSnapshot?,
+        children: [TaskSnapshot],
+        progress: TaskChildrenProgress?,
+        l10n: L10n
+    ) -> some View {
+        HStack(spacing: 6) {
+            if let parent {
+                let parentLabel = parent.record.title.isEmpty ? parent.dir : parent.record.title
+                Button {
+                    if !parent.archived {
+                        store.selectTask(parent.id)
+                    } else {
+                        store.showToast(l10n.t(
+                            "Parent task \"\(parentLabel)\" is archived — view it in History",
+                            "父任务「\(parentLabel)」已归档，可在「历史」标签页查看"
+                        ))
+                        store.selectedTab = .history
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("↑ \(parentLabel)")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 160, alignment: .leading)
+                        if parent.archived {
+                            Text(l10n.t("archived", "已归档"))
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .foregroundStyle(parent.archived ? Color.secondary : Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background((parent.archived ? Color.secondary : Color.accentColor).opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                .help(parent.archived
+                    ? l10n.t("Archived parent task (click to open History)", "已归档父任务（点击前往历史标签页）")
+                    : l10n.t("Switch to parent task: \(parentLabel)", "切换到父任务：\(parentLabel)"))
+            }
+
+            if let progress {
+                StatusPill(
+                    text: "\(progress.completed)/\(progress.total)",
+                    color: progress.completed == progress.total ? .green : .blue,
+                    systemImage: "list.bullet.indent"
+                )
+            }
+
+            if !children.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(children) { child in
+                            let childLabel = child.record.title.isEmpty ? child.dir : child.record.title
+                            let dotColor = childStatusDotColor(child)
+                            Button {
+                                if !child.archived {
+                                    store.selectTask(child.id)
+                                } else {
+                                    store.showToast(l10n.t(
+                                        "Child task \"\(childLabel)\" is archived — view it in History",
+                                        "子任务「\(childLabel)」已归档，可在「历史」标签页查看"
+                                    ))
+                                    store.selectedTab = .history
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(dotColor)
+                                        .frame(width: 5.5, height: 5.5)
+                                    Text(childLabel)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(child.archived ? .secondary : .primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(maxWidth: 140, alignment: .leading)
+                                    if child.archived {
+                                        Image(systemName: "archivebox")
+                                            .font(.system(size: 8.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                            }
+                            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                            .help(child.archived
+                                ? l10n.t("\(childLabel) (archived — click to open History)", "\(childLabel)（已归档 — 点击前往历史）")
+                                : l10n.t("Switch to child task: \(childLabel) (\(child.record.status))", "切换到子任务：\(childLabel)（\(child.record.status)）"))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    private func childStatusDotColor(_ child: TaskSnapshot) -> Color {
+        if child.isDone { return .green }
+        let lower = child.record.status.lowercased()
+        if lower == "in_progress" || lower == "review" { return .blue }
+        return .secondary
     }
 
     @ViewBuilder
@@ -932,6 +1095,7 @@ struct FlowTabView: View {
         case .start: return l10n.t("Start", "激活")
         case .archive: return l10n.t("Archive", "归档")
         case .specCheck: return l10n.t("Spec Check", "Spec 体检")
+        case .workflowCheck: return l10n.t("Workflow Check", "工作流校验")
         case .trellisUpdateDryRun: return l10n.t("Update Preview", "升级预览")
         case .trellisUpdateSafe: return l10n.t("Safe Update", "安全升级")
         case .trellisUpdateCreateNew: return l10n.t("Update + .new", "升级并生成 .new")

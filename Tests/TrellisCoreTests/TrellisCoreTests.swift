@@ -1361,6 +1361,14 @@ public enum TrellisCoreTestRunner {
         try testCLIResolverSemVerSortAndStrictConflictExtraction()
         try testVerifyOnlyWorkflowPlanningStepsAndNoFalseContextWarning()
         try testWorktreeGitSignalsAndGovernanceIntegration()
+        try testWorktreeResolverDualRootSymlinkDiscoveryConfigAndBoundary()
+        try testWorktreeResolverSubmoduleExclusionAndMissingCommonDirFallback()
+        try testWorktreeFamilyRealGitWorktree()
+        try testHookEventParserLinkedWorktreeAndToolClassification()
+        try testMemoryReaderAggregatesLinkedWorktreeSessions()
+        try testTaskHierarchyDisplayStatusAndParentChildLinks()
+        try testTaskActionRunnerSpecCheckAndWorkflowCheckFallbacks()
+        try testBridgeTemplatesFindTrellisRootWithNode()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {

@@ -113,7 +113,7 @@ public enum SpecAndGitAnalyzer: Sendable {
         let softOversized = specs.filter { $0.budgetStatus == .softOversized }.sorted { $0.charCount > $1.charCount }
         var lines: [String] = [
             "请帮我清理项目 \(projectName) 的 `.trellis/spec/` 规范文档：",
-            "1. 先运行 `python3 ./.trellis/scripts/task.py spec-check`（若旧版脚本暂不支持，则直接扫描 `.trellis/spec/` 的体积、孤儿文件、断链和 `paths:` 串台）。",
+            "1. 先运行 `python3 ./.trellis/scripts/task.py spec-check --drift`（若旧版脚本暂不支持 `--drift`，则回退运行 `spec-check`；若仍不支持，则直接扫描 `.trellis/spec/` 的体积、孤儿文件、断链和 `paths:` 串台）。",
             "2. 按 P0（超硬上限/断链/串台）与 P1（超软上限/去重瘦身）给出精简拆分方案，保留全部核心契约与避坑规则，去掉一次性任务流水账。",
             "3. 建议单篇控制在 ≤ \(limits.softMaxChars > 0 ? limits.softMaxChars : SpecBudgetLimits.defaultSoftMaxChars) 字符，严格低于 \(limits.hardMaxBytes > 0 ? limits.hardMaxBytes : SpecBudgetLimits.defaultHardMaxBytes) 字节。",
         ]

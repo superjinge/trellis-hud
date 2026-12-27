@@ -78,13 +78,19 @@ public enum MemoryReader: Sendable {
         homeDirectory: String? = nil
     ) -> [MemorySessionItem] {
         let home = homeDirectory ?? NSHomeDirectory()
-        let normalizedTarget = projectPath.map { ConfigStore.normalizePath($0) }
+        let family: [String]
+        if let projectPath, !projectPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let normalizedTarget = ConfigStore.normalizePath(projectPath)
+            family = WorktreeResolver.worktreeFamily(for: normalizedTarget)
+        } else {
+            family = []
+        }
 
         var items: [MemorySessionItem] = []
-        items.append(contentsOf: scanAntigravitySessions(home: home, targetCwd: normalizedTarget, limit: limit))
-        items.append(contentsOf: scanClaudeSessions(home: home, targetCwd: normalizedTarget, limit: limit))
-        items.append(contentsOf: scanCodexSessions(home: home, targetCwd: normalizedTarget, limit: limit))
-        items.append(contentsOf: scanPiSessions(home: home, targetCwd: normalizedTarget, limit: limit))
+        items.append(contentsOf: scanAntigravitySessions(home: home, family: family, limit: limit))
+        items.append(contentsOf: scanClaudeSessions(home: home, family: family, limit: limit))
+        items.append(contentsOf: scanCodexSessions(home: home, family: family, limit: limit))
+        items.append(contentsOf: scanPiSessions(home: home, family: family, limit: limit))
 
         let sorted = items.sorted { lhs, rhs in
             let lDate = lhs.updatedAt ?? lhs.createdAt ?? .distantPast
@@ -248,7 +254,7 @@ public enum MemoryReader: Sendable {
 
     private static func scanAntigravitySessions(
         home: String,
-        targetCwd: String?,
+        family: [String],
         limit: Int
     ) -> [MemorySessionItem] {
         let fm = FileManager.default
@@ -306,8 +312,8 @@ public enum MemoryReader: Sendable {
                 storeHeader(path: cand.path, mtime: cand.mtime, item: item)
             }
 
-            if let targetCwd {
-                guard let cwd = item.cwd, pathsMatch(cwd, targetCwd) else { continue }
+            if !family.isEmpty {
+                guard let cwd = item.cwd, WorktreeResolver.isPath(cwd, inNormalizedFamily: family) else { continue }
             }
 
             items.append(item)
@@ -319,31 +325,40 @@ public enum MemoryReader: Sendable {
 
     private static func scanClaudeSessions(
         home: String,
-        targetCwd: String?,
+        family: [String],
         limit: Int
     ) -> [MemorySessionItem] {
         let fm = FileManager.default
         let projectsRoot = URL(fileURLWithPath: (home as NSString).appendingPathComponent(".claude/projects"), isDirectory: true)
         guard fm.fileExists(atPath: projectsRoot.path) else { return [] }
 
-        let projectDirs: [URL]
-        if let targetCwd {
-            let sanitized = sanitizeClaudeCwd(targetCwd)
-            let direct = projectsRoot.appendingPathComponent(sanitized, isDirectory: true)
-            projectDirs = fm.fileExists(atPath: direct.path) ? [direct] : []
+        let projectDirs: [(url: URL, memberCwd: String?)]
+        if !family.isEmpty {
+            var seenSanitized = Set<String>()
+            var resolvedDirs: [(url: URL, memberCwd: String?)] = []
+            for member in family {
+                let sanitized = sanitizeClaudeCwd(member)
+                guard seenSanitized.insert(sanitized).inserted else { continue }
+                let direct = projectsRoot.appendingPathComponent(sanitized, isDirectory: true)
+                if fm.fileExists(atPath: direct.path) {
+                    resolvedDirs.append((direct, member))
+                }
+            }
+            projectDirs = resolvedDirs
         } else {
-            projectDirs = (try? fm.contentsOfDirectory(
+            let dirs = (try? fm.contentsOfDirectory(
                 at: projectsRoot,
                 includingPropertiesForKeys: [.isDirectoryKey],
                 options: [.skipsHiddenFiles]
             )) ?? []
+            projectDirs = dirs.map { ($0, nil) }
         }
 
-        var files: [(id: String, path: String, mtime: Date)] = []
+        var files: [(id: String, path: String, mtime: Date, memberCwd: String?)] = []
         for dir in projectDirs {
             if files.count >= maxEnumeratedFilesPerPlatform { break }
             guard let entries = try? fm.contentsOfDirectory(
-                at: dir,
+                at: dir.url,
                 includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
@@ -352,7 +367,7 @@ public enum MemoryReader: Sendable {
                 let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
                 guard values?.isRegularFile == true else { continue }
                 let mtime = values?.contentModificationDate ?? .distantPast
-                files.append((fileURL.deletingPathExtension().lastPathComponent, fileURL.path, mtime))
+                files.append((fileURL.deletingPathExtension().lastPathComponent, fileURL.path, mtime, dir.memberCwd))
             }
         }
 
@@ -398,7 +413,7 @@ public enum MemoryReader: Sendable {
                     id: entry.id,
                     platform: .claude,
                     title: title,
-                    cwd: cwd ?? targetCwd,
+                    cwd: cwd ?? entry.memberCwd,
                     createdAt: createdAt ?? entry.mtime,
                     updatedAt: entry.mtime,
                     filePath: entry.path,
@@ -407,7 +422,13 @@ public enum MemoryReader: Sendable {
                 storeHeader(path: entry.path, mtime: entry.mtime, item: item)
             }
 
-            if let targetCwd, let cwd = item.cwd, !pathsMatch(cwd, targetCwd) { continue }
+            if !family.isEmpty {
+                if let cwd = item.cwd {
+                    guard WorktreeResolver.isPath(cwd, inNormalizedFamily: family) else { continue }
+                } else if entry.memberCwd == nil {
+                    continue
+                }
+            }
             items.append(item)
             if items.count >= limit { break }
         }
@@ -416,7 +437,7 @@ public enum MemoryReader: Sendable {
 
     private static func scanCodexSessions(
         home: String,
-        targetCwd: String?,
+        family: [String],
         limit: Int
     ) -> [MemorySessionItem] {
         let fm = FileManager.default
@@ -496,8 +517,8 @@ public enum MemoryReader: Sendable {
                 storeHeader(path: entry.path, mtime: entry.mtime, item: item)
             }
 
-            if let targetCwd {
-                guard let cwd = item.cwd, pathsMatch(cwd, targetCwd) else { continue }
+            if !family.isEmpty {
+                guard let cwd = item.cwd, WorktreeResolver.isPath(cwd, inNormalizedFamily: family) else { continue }
             }
 
             items.append(item)
@@ -508,7 +529,7 @@ public enum MemoryReader: Sendable {
 
     private static func scanPiSessions(
         home: String,
-        targetCwd: String?,
+        family: [String],
         limit: Int
     ) -> [MemorySessionItem] {
         let fm = FileManager.default
@@ -588,8 +609,8 @@ public enum MemoryReader: Sendable {
                 storeHeader(path: entry.path, mtime: entry.mtime, item: item)
             }
 
-            if let targetCwd {
-                guard let cwd = item.cwd, pathsMatch(cwd, targetCwd) else { continue }
+            if !family.isEmpty {
+                guard let cwd = item.cwd, WorktreeResolver.isPath(cwd, inNormalizedFamily: family) else { continue }
             }
 
             items.append(item)
@@ -1071,12 +1092,6 @@ public enum MemoryReader: Sendable {
             if ch == "/" || ch == "_" { out.append("-") } else { out.append(ch) }
         }
         return out
-    }
-
-    private static func pathsMatch(_ a: String, _ b: String) -> Bool {
-        let na = ConfigStore.normalizePath(a)
-        let nb = ConfigStore.normalizePath(b)
-        return na == nb || na.hasPrefix(nb + "/")
     }
 
     private static func decodeTrellisMemJSON(_ json: Any) -> [MemorySessionItem] {

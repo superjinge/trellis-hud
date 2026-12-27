@@ -189,9 +189,17 @@ private struct WorkbenchTopBarView: View {
                     Button {
                         store.selectTask(task.id)
                     } label: {
-                        let label = task.record.title.isEmpty ? task.dir : task.record.title
+                        let baseLabel = task.record.title.isEmpty ? task.dir : task.record.title
+                        let hasParent = !(task.record.parent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                        let prefix = hasParent ? "↳ " : ""
+                        let progressSuffix = TaskHierarchy.childrenProgress(for: task, in: store.allProjectTasks)
+                            .map { " [\($0.completed)/\($0.total)]" } ?? ""
+                        let displayStatus = TaskHierarchy.displayStatus(for: task, allTasks: store.allProjectTasks)
+                        let statusSuffix = displayStatus.lowercased() == "active"
+                            ? " · \(l10n.t("active", "进行中"))"
+                            : ""
                         HStack {
-                            Text("\(label) · \(l10n.phaseLabel(task.phase))")
+                            Text("\(prefix)\(baseLabel)\(progressSuffix) · \(l10n.phaseLabel(task.phase))\(statusSuffix)")
                             if task.id == store.selectedTask?.id {
                                 Image(systemName: "checkmark")
                             }

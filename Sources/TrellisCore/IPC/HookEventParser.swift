@@ -87,6 +87,7 @@ public enum HookEventParser {
         "trellis-break-loop": .breakLoop,
         "trellis-update-spec": .updateSpec,
         "trellis-archive": .archive,
+        "swarm": .swarm,
     ]
 
     private static let skillToAction: [String: TrellisAction] = [
@@ -96,6 +97,7 @@ public enum HookEventParser {
         "trellis-check": .check,
         "trellis-break-loop": .breakLoop,
         "trellis-update-spec": .updateSpec,
+        "trellis-decompose": .decompose,
     ]
 
     public static func classifyTool(toolName: String, command: String, skill: String) -> TrellisAction? {
@@ -367,24 +369,8 @@ public enum HookEventParser {
     }
 
     private static func projectRootForPath(_ path: String) -> String {
-        let fm = FileManager.default
-        var current = URL(fileURLWithPath: ConfigStore.expandHome(path))
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: current.path, isDirectory: &isDir), !isDir.boolValue {
-            current.deleteLastPathComponent()
-        }
-        while true {
-            let tasksDir = current.appendingPathComponent(".trellis/tasks", isDirectory: true)
-            var tasksIsDir: ObjCBool = false
-            if fm.fileExists(atPath: tasksDir.path, isDirectory: &tasksIsDir), tasksIsDir.boolValue {
-                return ConfigStore.normalizePath(current.path)
-            }
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path {
-                return ConfigStore.normalizePath(path)
-            }
-            current = parent
-        }
+        WorktreeResolver.resolveTrellisProject(for: path)?.trellisRoot
+            ?? ConfigStore.normalizePath(path)
     }
 
     private static func looksLikeTaskId(_ value: String) -> Bool {
@@ -440,7 +426,11 @@ public enum HookEventParser {
         }
         let rawPrefix = String(token[..<range.lowerBound])
         guard rawPrefix.hasPrefix("/") else { return false }
-        return ConfigStore.normalizePath(rawPrefix).lowercased() == normalizedProject.lowercased()
+        let lowerTarget = normalizedProject.lowercased()
+        if ConfigStore.normalizePath(rawPrefix).lowercased() == lowerTarget {
+            return true
+        }
+        return WorktreeResolver.resolveTrellisProject(for: rawPrefix)?.trellisRoot.lowercased() == lowerTarget
     }
 
     private static func runtimeTaskForSession(project: String, sessionId: String) -> String? {

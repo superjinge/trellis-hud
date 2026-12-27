@@ -96,6 +96,7 @@ public struct HUDDataProvider: Sendable {
     public var runTaskAction: @Sendable (ActionKind, String, String, Bool) async -> ActionResult
     public var resolveCLIVersion: @Sendable () -> String?
     public var runSpecCheck: @Sendable (String) async -> ActionResult
+    public var runWorkflowCheck: @Sendable (String) async -> ActionResult
     public var runProjectUpdate: @Sendable (String, TrellisUpdateMode) async -> ActionResult
     public var getHookStatuses: @Sendable () -> [AgentHookStatusInfo]
     public var configureHook: @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo
@@ -121,6 +122,9 @@ public struct HUDDataProvider: Sendable {
         resolveCLIVersion: @escaping @Sendable () -> String? = { nil },
         runSpecCheck: @escaping @Sendable (String) async -> ActionResult = { _ in
             ActionResult(success: false, action: .specCheck, exitCode: 1, message: "Not configured")
+        },
+        runWorkflowCheck: @escaping @Sendable (String) async -> ActionResult = { _ in
+            ActionResult(success: false, action: .workflowCheck, exitCode: 1, message: "Not configured")
         },
         runProjectUpdate: @escaping @Sendable (String, TrellisUpdateMode) async -> ActionResult = { _, mode in
             let kind: ActionKind = switch mode {
@@ -157,6 +161,7 @@ public struct HUDDataProvider: Sendable {
         self.runTaskAction = runTaskAction
         self.resolveCLIVersion = resolveCLIVersion
         self.runSpecCheck = runSpecCheck
+        self.runWorkflowCheck = runWorkflowCheck
         self.runProjectUpdate = runProjectUpdate
         self.getHookStatuses = getHookStatuses
         self.configureHook = configureHook
@@ -179,7 +184,8 @@ public struct HUDDataProvider: Sendable {
                 var projects = ProjectScanner.discoverProjects(roots: roots, maxDepth: 3)
                 var seen = Set(projects.map(\.path))
                 for rawPath in dynamicProjects {
-                    let normalized = ConfigStore.normalizePath(rawPath)
+                    let normalized = WorktreeResolver.resolveTrellisProject(for: rawPath)?.trellisRoot
+                        ?? ConfigStore.normalizePath(rawPath)
                     guard !seen.contains(normalized) else { continue }
                     let tasksDir = URL(fileURLWithPath: normalized).appendingPathComponent(".trellis/tasks").path
                     var isDir: ObjCBool = false
@@ -245,6 +251,9 @@ public struct HUDDataProvider: Sendable {
             },
             runSpecCheck: { projectPath in
                 await actionRunner.runSpecCheck(projectPath: projectPath)
+            },
+            runWorkflowCheck: { projectPath in
+                await actionRunner.runWorkflowCheck(projectPath: projectPath)
             },
             runProjectUpdate: { projectPath, mode in
                 switch mode {
@@ -479,6 +488,10 @@ public final class HUDStore {
             return match
         }
         return activeTasks.first
+    }
+
+    public var allProjectTasks: [TaskSnapshot] {
+        activeTasks + archivedTasks
     }
 
     public var selectedSpec: SpecDocument? {
@@ -820,6 +833,9 @@ public final class HUDStore {
         specCheckResult = nil
         upgradeActionResult = nil
         isUpgradePopoverOpen = false
+        archivedTasks = []
+        journals = []
+        memorySessions = []
         historyDirty = true
         historyLoadedForProject = nil
         refreshSelectedProjectDetails()
@@ -1021,13 +1037,12 @@ public final class HUDStore {
             }
 
             if self.activeTasks != workspace.activeTasks { self.activeTasks = workspace.activeTasks }
+            if self.archivedTasks != workspace.archivedTasks { self.archivedTasks = workspace.archivedTasks }
             if self.specs != workspace.specs { self.specs = workspace.specs }
             if self.gitStatus != workspace.gitStatus { self.gitStatus = workspace.gitStatus }
 
-            if let archived = workspace.archivedTasks,
-               let journals = workspace.journals,
+            if let journals = workspace.journals,
                let memory = workspace.memorySessions {
-                if self.archivedTasks != archived { self.archivedTasks = archived }
                 if self.journals != journals { self.journals = journals }
                 if self.memorySessions != memory { self.memorySessions = memory }
                 self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1086,12 +1101,11 @@ public final class HUDStore {
             guard self.selectedProjectPath == targetProject else { return }
 
             if self.activeTasks != workspace.activeTasks { self.activeTasks = workspace.activeTasks }
+            if self.archivedTasks != workspace.archivedTasks { self.archivedTasks = workspace.archivedTasks }
             if self.specs != workspace.specs { self.specs = workspace.specs }
             if self.gitStatus != workspace.gitStatus { self.gitStatus = workspace.gitStatus }
-            if let archived = workspace.archivedTasks,
-               let journals = workspace.journals,
+            if let journals = workspace.journals,
                let memory = workspace.memorySessions {
-                if self.archivedTasks != archived { self.archivedTasks = archived }
                 if self.journals != journals { self.journals = journals }
                 if self.memorySessions != memory { self.memorySessions = memory }
                 self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1117,10 +1131,10 @@ public final class HUDStore {
 
     private struct ProjectWorkspaceScanResult: Sendable {
         let activeTasks: [TaskSnapshot]
+        let archivedTasks: [TaskSnapshot]
         let specs: [SpecDocument]
         let gitStatus: GitStatusSnapshot?
         let scannedWorktreePath: String?
-        let archivedTasks: [TaskSnapshot]?
         let journals: [WorkspaceJournal]?
         let memorySessions: [MemorySessionItem]?
     }
@@ -1147,15 +1161,15 @@ public final class HUDStore {
         let active = projectPath.map {
             ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
         } ?? rawActive
-        let archived = shouldLoadHistory ? (projectPath.map { provider.scanArchivedTasks($0) } ?? []) : nil
+        let archived = projectPath.map { provider.scanArchivedTasks($0) } ?? []
         let journals = shouldLoadHistory ? (projectPath.map { provider.scanJournals($0) } ?? []) : nil
         let memory = shouldLoadHistory ? provider.searchMemory(historyQuery, projectPath) : nil
         return ProjectWorkspaceScanResult(
             activeTasks: active,
+            archivedTasks: archived,
             specs: specsAndGit.0,
             gitStatus: specsAndGit.1,
             scannedWorktreePath: preferredGitPath,
-            archivedTasks: archived,
             journals: journals,
             memorySessions: memory
         )
@@ -1402,6 +1416,39 @@ public final class HUDStore {
 
     public func dismissSpecCheckResult() {
         specCheckResult = nil
+    }
+
+    public func runWorkflowCheck() {
+        guard runningAction == nil else { return }
+        guard let projectPath = selectedProject?.path else {
+            showToast(l10n.t("Select a Trellis project first", "请先选择一个 Trellis 项目"), isError: true)
+            return
+        }
+        runningAction = .workflowCheck
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.runWorkflowCheck(projectPath)
+            guard let self else { return }
+            self.runningAction = nil
+            guard self.selectedProject?.path == projectPath else { return }
+            self.lastActionResult = result
+            if result.success {
+                let firstLine = result.message
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map(String.init)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = self.l10n.t("Workflow check passed", "工作流校验通过")
+                self.showToast((firstLine?.isEmpty == false) ? firstLine! : fallback)
+            } else {
+                let detail = result.message.isEmpty ? result.stderr : result.message
+                let firstLine = detail
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map(String.init) ?? self.l10n.t("Workflow check failed", "工作流校验失败")
+                self.showToast(firstLine, isError: true)
+            }
+        }
     }
 
     public func copySpecCleanupPrompt() {
@@ -1694,15 +1741,17 @@ public final class HUDStore {
 
     public func ingestHookEvent(_ event: HookEvent) {
         let rawProject = event.project
-        let alreadyKnown = projects.contains(where: { $0.path == rawProject })
-            || config.dynamicProjects.contains(rawProject)
+        let isKnownCanonicalProject = projects.contains(where: { $0.path == rawProject })
 
-        let normalizedProject = alreadyKnown ? rawProject : ConfigStore.normalizePath(rawProject)
+        let normalizedProject = isKnownCanonicalProject
+            ? rawProject
+            : (WorktreeResolver.resolveTrellisProject(for: rawProject)?.trellisRoot
+                ?? ConfigStore.normalizePath(rawProject))
         var normalizedEvent = event
         normalizedEvent.project = normalizedProject
 
         // Short-circuit in memory before touching FileManager
-        if !alreadyKnown,
+        if !isKnownCanonicalProject,
            !projects.contains(where: { $0.path == normalizedProject }),
            !config.dynamicProjects.contains(normalizedProject),
            !normalizedProject.isEmpty {

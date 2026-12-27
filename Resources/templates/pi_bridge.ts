@@ -19,9 +19,9 @@
  * Trellis Card is not installed.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 /* ── Config ───────────────────────────────────────────────────────────── */
 
@@ -104,12 +104,84 @@ function resolveProjectRoot(ctx: any): string {
   return findTrellisRoot(String(cwd));
 }
 
-/** Walk up from cwd looking for a `.trellis/tasks` directory. */
+function resolveMainWorktreeRoot(dir: string): string | null {
+  try {
+    const dotGit = join(dir, ".git");
+    if (!statSync(dotGit).isFile()) return null;
+    const raw = readFileSync(dotGit, "utf8");
+    let gitdirRaw = "";
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (/^gitdir:/i.test(trimmed)) {
+        gitdirRaw = trimmed.slice("gitdir:".length).trim();
+        break;
+      }
+    }
+    if (!gitdirRaw) return null;
+    const gitdir = resolve(dir, gitdirRaw);
+
+    let mainRoot: string | null = null;
+    const commondirFile = join(gitdir, "commondir");
+    if (existsSync(commondirFile)) {
+      const commonRaw = readFileSync(commondirFile, "utf8").trim();
+      if (!commonRaw) return null;
+      const commonPath = resolve(gitdir, commonRaw);
+      mainRoot = basename(commonPath) === ".git" ? dirname(commonPath) : commonPath;
+    } else {
+      const normGitdir = gitdir.replace(/\\/g, "/");
+      const idx = normGitdir.lastIndexOf("/.git/worktrees/");
+      if (idx > 0) {
+        mainRoot = normGitdir.slice(0, idx);
+      } else if (idx === 0) {
+        mainRoot = "/";
+      }
+    }
+    if (!mainRoot) return null;
+    try {
+      if (realpathSync(mainRoot) === realpathSync(dir)) return null;
+    } catch {
+      if (resolve(mainRoot) === resolve(dir)) return null;
+    }
+    return mainRoot;
+  } catch {
+    return null;
+  }
+}
+
+/** Walk up from cwd looking for a `.trellis/tasks` directory, resolving linked worktrees to the main repo root. */
 function findTrellisRoot(start: string): string {
   let cur = start || process.cwd() || "";
+  if (cur) {
+    try {
+      cur = resolve(cur);
+    } catch {
+      /* keep original cur */
+    }
+  }
   for (let i = 0; i < 16 && cur; i++) {
     try {
-      if (existsSync(join(cur, ".trellis", "tasks"))) return cur;
+      const trellisDir = join(cur, ".trellis");
+      if (existsSync(join(trellisDir, "tasks"))) {
+        try {
+          const realTrellis = realpathSync(trellisDir);
+          const realCur = realpathSync(cur);
+          const realParent = dirname(realTrellis);
+          if (realParent !== realCur && existsSync(join(realParent, ".trellis", "tasks"))) {
+            return realParent;
+          }
+        } catch {
+          /* ignore symlink resolution errors */
+        }
+        const mainRoot = resolveMainWorktreeRoot(cur);
+        if (mainRoot && existsSync(join(mainRoot, ".trellis", "tasks"))) {
+          return mainRoot;
+        }
+        return cur;
+      }
+      const mainRoot = resolveMainWorktreeRoot(cur);
+      if (mainRoot && existsSync(join(mainRoot, ".trellis", "tasks"))) {
+        return mainRoot;
+      }
     } catch {
       return start;
     }
