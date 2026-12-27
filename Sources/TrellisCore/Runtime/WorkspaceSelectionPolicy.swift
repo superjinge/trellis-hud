@@ -33,10 +33,14 @@ public enum WorkspaceSelectionPolicy {
     /// After scanning a project's active tasks, pick the task that should remain selected.
     public static func resolvedTaskId(
         preferred: String?,
+        currentTaskId: String? = nil,
         availableIds: [String]
     ) -> String? {
         if let preferred, availableIds.contains(preferred) {
             return preferred
+        }
+        if let currentTaskId, availableIds.contains(currentTaskId) {
+            return currentTaskId
         }
         return availableIds.first
     }

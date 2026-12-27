@@ -361,6 +361,7 @@ public final class HUDStore {
     public var activeTasks: [TaskSnapshot] = []
     public var archivedTasks: [TaskSnapshot] = []
     public var selectedTaskId: String?
+    public var runtimeCurrentTaskId: String?
 
     public var specs: [SpecDocument] = []
     public var gitStatus: GitStatusSnapshot?
@@ -433,6 +434,7 @@ public final class HUDStore {
     private var historyLoadedForProject: String?
     private var historyDirty: Bool = true
     private var lastLoadedDocTaskDir: String?
+    private var lastObservedRuntimeTaskId: String?
 
     private static let showMenuBarIconDefaultsKey = "trellisHUD.showMenuBarIcon"
     private static let workbenchWidthDefaultsKey = "trellisHUD.workbenchWidth"
@@ -590,6 +592,9 @@ public final class HUDStore {
         let shortPhase = loc.shortPhaseLabel(task.phase)
         if task.totalChecklistCount > 0 {
             return "\(shortPhase) \(task.completedChecklistCount)/\(task.totalChecklistCount)"
+        }
+        if let prog = TaskHierarchy.childrenProgress(for: task, in: allProjectTasks) {
+            return "\(shortPhase) \(prog.completed)/\(prog.total)"
         }
         return shortPhase
     }
@@ -826,6 +831,8 @@ public final class HUDStore {
         config.selectedProjectPath = path
         persistConfig()
         selectedTaskId = nil
+        runtimeCurrentTaskId = nil
+        lastObservedRuntimeTaskId = nil
         selectedDocPath = nil
         selectedDocContent = ""
         lastLoadedDocTaskDir = nil
@@ -1036,29 +1043,7 @@ public final class HUDStore {
                 return
             }
 
-            if self.activeTasks != workspace.activeTasks { self.activeTasks = workspace.activeTasks }
-            if self.archivedTasks != workspace.archivedTasks { self.archivedTasks = workspace.archivedTasks }
-            if self.specs != workspace.specs { self.specs = workspace.specs }
-            if self.gitStatus != workspace.gitStatus { self.gitStatus = workspace.gitStatus }
-
-            if let journals = workspace.journals,
-               let memory = workspace.memorySessions {
-                if self.journals != journals { self.journals = journals }
-                if self.memorySessions != memory { self.memorySessions = memory }
-                self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                self.historyLoadedForProject = targetProject
-                self.historyDirty = false
-            } else {
-                self.historyDirty = true
-            }
-
-            self.selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
-                preferred: self.selectedTaskId,
-                availableIds: self.activeTasks.map(\.id)
-            )
-            if self.selectedTask?.existingWorktreePath != workspace.scannedWorktreePath {
-                self.refreshSpecsAndGitForSelectedTaskIfNeeded()
-            }
+            self.applyWorkspaceScanResult(workspace, projectPath: targetProject, historyQuery: query)
             if self.selectedSpecPath == nil || !self.specs.contains(where: { $0.relativePath == self.selectedSpecPath }) {
                 self.selectedSpecPath = self.specs.first?.relativePath
             }
@@ -1100,32 +1085,55 @@ public final class HUDStore {
             guard !Task.isCancelled, let self else { return }
             guard self.selectedProjectPath == targetProject else { return }
 
-            if self.activeTasks != workspace.activeTasks { self.activeTasks = workspace.activeTasks }
-            if self.archivedTasks != workspace.archivedTasks { self.archivedTasks = workspace.archivedTasks }
-            if self.specs != workspace.specs { self.specs = workspace.specs }
-            if self.gitStatus != workspace.gitStatus { self.gitStatus = workspace.gitStatus }
-            if let journals = workspace.journals,
-               let memory = workspace.memorySessions {
-                if self.journals != journals { self.journals = journals }
-                if self.memorySessions != memory { self.memorySessions = memory }
-                self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                self.historyLoadedForProject = targetProject
-                self.historyDirty = false
-            } else {
-                self.historyDirty = true
-            }
-
-            self.selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
-                preferred: self.selectedTaskId,
-                availableIds: self.activeTasks.map(\.id)
-            )
-            if self.selectedTask?.existingWorktreePath != workspace.scannedWorktreePath {
-                self.refreshSpecsAndGitForSelectedTaskIfNeeded()
-            }
+            self.applyWorkspaceScanResult(workspace, projectPath: targetProject, historyQuery: query)
             self.selectedSpecPath = self.specs.first?.relativePath
             if let doc = self.selectedTask?.artifacts.documentPaths.first {
                 self.loadDocument(doc)
             }
+        }
+    }
+
+    private func applyWorkspaceScanResult(
+        _ workspace: ProjectWorkspaceScanResult,
+        projectPath: String?,
+        historyQuery: String
+    ) {
+        if activeTasks != workspace.activeTasks { activeTasks = workspace.activeTasks }
+        if archivedTasks != workspace.archivedTasks { archivedTasks = workspace.archivedTasks }
+        if specs != workspace.specs { specs = workspace.specs }
+        if gitStatus != workspace.gitStatus { gitStatus = workspace.gitStatus }
+
+        if let journals = workspace.journals,
+           let memory = workspace.memorySessions {
+            if self.journals != journals { self.journals = journals }
+            if self.memorySessions != memory { self.memorySessions = memory }
+            completedMemoryQuery = historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            historyLoadedForProject = projectPath
+            historyDirty = false
+        } else {
+            historyDirty = true
+        }
+
+        let runtimeTaskId = workspace.runtimeTaskId
+        let previousRuntimeTaskId = lastObservedRuntimeTaskId
+        if runtimeCurrentTaskId != runtimeTaskId {
+            runtimeCurrentTaskId = runtimeTaskId
+        }
+        lastObservedRuntimeTaskId = runtimeTaskId
+
+        let availableIds = activeTasks.map(\.id)
+        let runtimeChanged = runtimeTaskId != nil && runtimeTaskId != previousRuntimeTaskId
+        if autoFollowFocus, !isExpanded, runtimeChanged, let runtimeTaskId, availableIds.contains(runtimeTaskId) {
+            selectedTaskId = runtimeTaskId
+        } else {
+            selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+                preferred: selectedTaskId,
+                currentTaskId: runtimeTaskId,
+                availableIds: availableIds
+            )
+        }
+        if selectedTask?.existingWorktreePath != workspace.scannedWorktreePath {
+            refreshSpecsAndGitForSelectedTaskIfNeeded()
         }
     }
 
@@ -1135,6 +1143,7 @@ public final class HUDStore {
         let specs: [SpecDocument]
         let gitStatus: GitStatusSnapshot?
         let scannedWorktreePath: String?
+        let runtimeTaskId: String?
         let journals: [WorkspaceJournal]?
         let memorySessions: [MemorySessionItem]?
     }
@@ -1147,8 +1156,13 @@ public final class HUDStore {
         historyQuery: String
     ) -> ProjectWorkspaceScanResult {
         let rawActive = projectPath.map { provider.scanActiveTasks($0) } ?? []
+        let runtimeTaskDir = projectPath.flatMap { ProjectScanner.resolveCurrentTaskDir(projectPath: $0) }
+        let runtimeTaskId = runtimeTaskDir.flatMap { dirName in
+            rawActive.first(where: { $0.dir == dirName || $0.record.id == dirName })?.id
+        }
         let resolvedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
             preferred: preferredTaskId,
+            currentTaskId: runtimeTaskId,
             availableIds: rawActive.map(\.id)
         )
         let preferredGitPath = resolvedTaskId
@@ -1158,10 +1172,11 @@ public final class HUDStore {
         let specsAndGit = projectPath.map {
             provider.scanSpecsAndGit($0, preferredGitPath, specRefs)
         } ?? ([], nil)
-        let active = projectPath.map {
+        let gitEnriched = projectPath.map {
             ProjectScanner.enrichTasksWithGit(rawActive, gitStatus: specsAndGit.1, projectPath: $0)
         } ?? rawActive
         let archived = projectPath.map { provider.scanArchivedTasks($0) } ?? []
+        let active = TaskHierarchy.applyHierarchySignals(to: gitEnriched, archivedTasks: archived)
         let journals = shouldLoadHistory ? (projectPath.map { provider.scanJournals($0) } ?? []) : nil
         let memory = shouldLoadHistory ? provider.searchMemory(historyQuery, projectPath) : nil
         return ProjectWorkspaceScanResult(
@@ -1170,6 +1185,7 @@ public final class HUDStore {
             specs: specsAndGit.0,
             gitStatus: specsAndGit.1,
             scannedWorktreePath: preferredGitPath,
+            runtimeTaskId: runtimeTaskId,
             journals: journals,
             memorySessions: memory
         )

@@ -345,23 +345,35 @@ public enum ProjectScanner: Sendable {
                   !branch.isEmpty
             else { continue }
 
-            let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let baseBranch, !baseBranch.isEmpty, baseBranch != branch {
-                let effectiveGitDir: String
-                if let wtPath = task.resolvedWorktreePath, gitStatusByPath[wtPath] != nil {
-                    effectiveGitDir = wtPath
-                } else {
-                    effectiveGitDir = normalizedProject
+            let effectiveGitDir: String
+            if let wtPath = task.resolvedWorktreePath, gitStatusByPath[wtPath] != nil {
+                effectiveGitDir = wtPath
+            } else {
+                effectiveGitDir = normalizedProject
+            }
+
+            if let startCommit = task.record.startCommit?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !startCommit.isEmpty {
+                let cacheKey = "\(effectiveGitDir)::\(startCommit)..\(branch)"
+                if branchCommitCounts[cacheKey] == nil,
+                   let count = SpecAndGitAnalyzer.countCommitsSince(
+                       projectPath: effectiveGitDir,
+                       startCommit: startCommit,
+                       branch: branch
+                   ) {
+                    branchCommitCounts[cacheKey] = count
                 }
+            } else if let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !baseBranch.isEmpty,
+                      baseBranch != branch {
                 let cacheKey = "\(effectiveGitDir)::\(baseBranch)..\(branch)"
-                if branchCommitCounts[cacheKey] == nil {
-                    if let count = SpecAndGitAnalyzer.countCommitsAhead(
-                        projectPath: effectiveGitDir,
-                        baseBranch: baseBranch,
-                        branch: branch
-                    ) {
-                        branchCommitCounts[cacheKey] = count
-                    }
+                if branchCommitCounts[cacheKey] == nil,
+                   let count = SpecAndGitAnalyzer.countCommitsAhead(
+                       projectPath: effectiveGitDir,
+                       baseBranch: baseBranch,
+                       branch: branch
+                   ) {
+                    branchCommitCounts[cacheKey] = count
                 }
             }
         }
@@ -394,6 +406,13 @@ public enum ProjectScanner: Sendable {
             }
         }
         let normalizedMainGitPath = gitStatus.map { ConfigStore.normalizePath($0.projectPath) }
+        var branchTaskCounts: [String: Int] = [:]
+        for task in tasks where !task.archived {
+            if let branch = task.record.branch?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !branch.isEmpty {
+                branchTaskCounts[branch, default: 0] += 1
+            }
+        }
 
         return tasks.map { task in
             guard !task.archived else { return task }
@@ -425,32 +444,37 @@ public enum ProjectScanner: Sendable {
             }
 
             let currentBranch = effectiveGit?.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let taskBranch = task.record.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let baseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isOnTaskBranch: Bool
-            if let taskBranch, !taskBranch.isEmpty {
-                isOnTaskBranch = (currentBranch == taskBranch)
-            } else {
-                isOnTaskBranch = false
-            }
+            let rawTaskBranch = task.record.branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let taskBranch = (rawTaskBranch?.isEmpty == false) ? rawTaskBranch : nil
+            let rawBaseBranch = task.record.baseBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseBranch = (rawBaseBranch?.isEmpty == false) ? rawBaseBranch : nil
+            let rawStartCommit = task.record.startCommit?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let startCommit = (rawStartCommit?.isEmpty == false) ? rawStartCommit : nil
+            let isOnTaskBranch = taskBranch.map { currentBranch == $0 } ?? false
 
             if isOnTaskBranch, let effectiveGit, effectiveGit.isValidRepository {
                 updated.isTaskBranchClean = effectiveGit.isClean
-            } else if (taskBranch == nil || taskBranch?.isEmpty == true), let effectiveGit, effectiveGit.isValidRepository {
+            } else if taskBranch == nil, let effectiveGit, effectiveGit.isValidRepository {
                 // Only inspect working tree cleanliness for commit-pinned tasks when branch isn't set
                 if !(task.record.commit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
                     updated.isTaskBranchClean = effectiveGit.isClean
                 }
             }
 
-            if let taskBranch, !taskBranch.isEmpty {
-                if let baseBranch, !baseBranch.isEmpty, baseBranch != taskBranch {
-                    let rangeKey = "\(baseBranch)..\(taskBranch)"
-                    let effectiveDir = effectiveGit.map { ConfigStore.normalizePath($0.projectPath) }
-                    let count = effectiveDir.flatMap { branchCommitCounts["\($0)::\(rangeKey)"] }
-                        ?? branchCommitCounts["\(taskProject)::\(rangeKey)"]
-                        ?? branchCommitCounts[rangeKey]
-                    if let count {
+            let effectiveDir = effectiveGit.map { ConfigStore.normalizePath($0.projectPath) }
+            func lookupCount(_ rangeKey: String) -> Int? {
+                effectiveDir.flatMap { branchCommitCounts["\($0)::\(rangeKey)"] }
+                    ?? branchCommitCounts["\(taskProject)::\(rangeKey)"]
+                    ?? branchCommitCounts[rangeKey]
+            }
+
+            if let taskBranch {
+                if let startCommit {
+                    if let count = lookupCount("\(startCommit)..\(taskBranch)") {
+                        updated.committedOnBranchCount = count
+                    }
+                } else if let baseBranch, baseBranch != taskBranch {
+                    if let count = lookupCount("\(baseBranch)..\(taskBranch)") {
                         updated.committedOnBranchCount = count
                     }
                 } else if isOnTaskBranch,
@@ -462,6 +486,10 @@ public enum ProjectScanner: Sendable {
                 }
             }
 
+            let hasParent = !(task.record.parent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let sharesBranch = taskBranch.map { (branchTaskCounts[$0] ?? 0) > 1 } ?? false
+            let allowBranchCommitFinishPromotion = (startCommit != nil) || (!hasParent && !sharesBranch)
+
             let (newPhase, newWarning) = inferWorkflowPhase(
                 status: updated.record.status,
                 archived: updated.archived,
@@ -471,7 +499,8 @@ public enum ProjectScanner: Sendable {
                 committedOnBranchCount: updated.committedOnBranchCount,
                 isTaskBranchClean: updated.isTaskBranchClean,
                 workflowWarning: updated.workflowDefinition.warning,
-                requiresContextCuration: updated.workflowDefinition.requiresContextCuration
+                requiresContextCuration: updated.workflowDefinition.requiresContextCuration,
+                allowBranchCommitFinishPromotion: allowBranchCommitFinishPromotion
             )
             updated.phase = newPhase
             updated.phaseWarning = newWarning
@@ -803,7 +832,8 @@ public enum ProjectScanner: Sendable {
         committedOnBranchCount: Int = 0,
         isTaskBranchClean: Bool? = nil,
         workflowWarning: String? = nil,
-        requiresContextCuration: Bool = true
+        requiresContextCuration: Bool = true,
+        allowBranchCommitFinishPromotion: Bool = true
     ) -> (WorkflowPhase, String?) {
         let normalized = status.lowercased()
         if archived {
@@ -822,8 +852,12 @@ public enum ProjectScanner: Sendable {
             return (.execute, workflowWarning)
         }
         if normalized == "in_progress" {
+            let hasIncompleteChecklist = !checklist.isEmpty && checklist.contains(where: { !$0.isCompleted })
             let hasRecordedCommit = !(recordCommit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            let branchCommittedAndClean = committedOnBranchCount > 0 && isTaskBranchClean == true
+            let branchCommittedAndClean = allowBranchCommitFinishPromotion
+                && !hasIncompleteChecklist
+                && committedOnBranchCount > 0
+                && isTaskBranchClean == true
             let recordedCommitAndClean = hasRecordedCommit && isTaskBranchClean != false
             if branchCommittedAndClean || recordedCommitAndClean {
                 return (.finish, workflowWarning)

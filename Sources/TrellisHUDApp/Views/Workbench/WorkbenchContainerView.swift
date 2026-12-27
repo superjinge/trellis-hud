@@ -191,15 +191,20 @@ private struct WorkbenchTopBarView: View {
                     } label: {
                         let baseLabel = task.record.title.isEmpty ? task.dir : task.record.title
                         let hasParent = !(task.record.parent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                        let prefix = hasParent ? "↳ " : ""
+                        let isLiveTask = !task.activeSessionIds.isEmpty || task.id == store.runtimeCurrentTaskId
+                        let prefix = (hasParent ? "↳ " : "") + (isLiveTask ? "● " : "")
                         let progressSuffix = TaskHierarchy.childrenProgress(for: task, in: store.allProjectTasks)
                             .map { " [\($0.completed)/\($0.total)]" } ?? ""
+                        let activeChildCount = TaskHierarchy.activeChildCount(for: task, in: store.allProjectTasks)
+                        let parallelSuffix = activeChildCount > 1
+                            ? " · \(activeChildCount) \(l10n.t("parallel", "并行"))"
+                            : ""
                         let displayStatus = TaskHierarchy.displayStatus(for: task, allTasks: store.allProjectTasks)
-                        let statusSuffix = displayStatus.lowercased() == "active"
+                        let statusSuffix = (displayStatus.lowercased() == "active" && task.phase == .plan)
                             ? " · \(l10n.t("active", "进行中"))"
                             : ""
                         HStack {
-                            Text("\(prefix)\(baseLabel)\(progressSuffix) · \(l10n.phaseLabel(task.phase))\(statusSuffix)")
+                            Text("\(prefix)\(baseLabel)\(progressSuffix) · \(l10n.phaseLabel(task.phase))\(parallelSuffix)\(statusSuffix)")
                             if task.id == store.selectedTask?.id {
                                 Image(systemName: "checkmark")
                             }

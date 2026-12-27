@@ -288,6 +288,7 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
     public var completedAt: String?
     public var branch: String?
     public var baseBranch: String?
+    public var startCommit: String?
     public var worktreePath: String?
     public var commit: String?
     public var prUrl: String?
@@ -315,6 +316,7 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
         completedAt: String? = nil,
         branch: String? = nil,
         baseBranch: String? = nil,
+        startCommit: String? = nil,
         worktreePath: String? = nil,
         commit: String? = nil,
         prUrl: String? = nil,
@@ -341,6 +343,7 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
         self.completedAt = completedAt
         self.branch = branch
         self.baseBranch = baseBranch
+        self.startCommit = startCommit
         self.worktreePath = worktreePath
         self.commit = commit
         self.prUrl = prUrl
@@ -373,6 +376,8 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
         case branch
         case baseBranch = "base_branch"
         case baseBranchCamel = "baseBranch"
+        case startCommit = "start_commit"
+        case startCommitCamel = "startCommit"
         case worktreePath = "worktree_path"
         case worktreePathCamel = "worktreePath"
         case commit
@@ -412,6 +417,8 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
         self.branch = try c.decodeIfPresent(String.self, forKey: .branch)
         self.baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
             ?? c.decodeIfPresent(String.self, forKey: .baseBranchCamel)
+        self.startCommit = try c.decodeIfPresent(String.self, forKey: .startCommit)
+            ?? c.decodeIfPresent(String.self, forKey: .startCommitCamel)
         self.worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
             ?? c.decodeIfPresent(String.self, forKey: .worktreePathCamel)
         self.commit = try c.decodeIfPresent(String.self, forKey: .commit)
@@ -445,6 +452,7 @@ public struct TaskRecord: Sendable, Codable, Equatable, Identifiable, Hashable {
         try c.encodeIfPresent(completedAt, forKey: .completedAt)
         try c.encodeIfPresent(branch, forKey: .branch)
         try c.encodeIfPresent(baseBranch, forKey: .baseBranch)
+        try c.encodeIfPresent(startCommit, forKey: .startCommit)
         try c.encodeIfPresent(worktreePath, forKey: .worktreePath)
         try c.encodeIfPresent(commit, forKey: .commit)
         try c.encodeIfPresent(prUrl, forKey: .prUrl)

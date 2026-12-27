@@ -269,7 +269,8 @@ public enum WorkflowParser: Sendable {
             // Current phase step-by-step evaluation
             switch mapped {
             case .plan:
-                let requiresContext = task.workflowDefinition.requiresContextCuration
+                let isUmbrella = !task.record.children.isEmpty
+                let requiresContext = task.workflowDefinition.requiresContextCuration && !isUmbrella
                 let needsContextCuration = requiresContext
                     && (task.artifacts.hasImplContextManifest || task.artifacts.hasCheckContextManifest)
                     && (task.artifacts.implContextCount == 0 || task.artifacts.checkContextCount == 0)
@@ -286,6 +287,8 @@ public enum WorkflowParser: Sendable {
                     } else if normId == "1.3" {
                         if contextReady {
                             states[step.id] = .done
+                        } else if isUmbrella {
+                            states[step.id] = .optional
                         } else if task.artifacts.hasPrd && needsContextCuration {
                             states[step.id] = .active
                         } else if !task.artifacts.hasImplContextManifest && !task.artifacts.hasCheckContextManifest {

@@ -440,17 +440,57 @@ public enum SpecAndGitAnalyzer: Sendable {
 
         var bestCount: Int?
         for baseRef in baseCandidates {
-            guard let out = runGit(
-                args: ["rev-list", "--count", "\(baseRef)..\(trimmedBranch)"],
-                cwd: normalized,
+            if let count = revListCount(
+                from: baseRef,
+                to: trimmedBranch,
+                in: normalized,
                 timeoutSeconds: timeoutSeconds
-            ) else { continue }
-            let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let count = Int(trimmed), count >= 0 {
+            ) {
                 bestCount = bestCount.map { min($0, count) } ?? count
             }
         }
         return bestCount
+    }
+
+    /// Counts commits on `branch` reachable after `startCommit` (`git rev-list --count <startCommit>..<branch>`).
+    public static func countCommitsSince(
+        projectPath: String,
+        startCommit: String,
+        branch: String,
+        timeoutSeconds: Double = 1.5
+    ) -> Int? {
+        let trimmedStart = startCommit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSafeGitRef(trimmedStart), isSafeGitRef(trimmedBranch) else {
+            return nil
+        }
+        let normalized = ConfigStore.normalizePath(projectPath)
+        return revListCount(
+            from: trimmedStart,
+            to: trimmedBranch,
+            in: normalized,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    private static func revListCount(
+        from startRef: String,
+        to endRef: String,
+        in normalizedProjectPath: String,
+        timeoutSeconds: Double
+    ) -> Int? {
+        guard let out = runGit(
+            args: ["rev-list", "--count", "\(startRef)..\(endRef)"],
+            cwd: normalizedProjectPath,
+            timeoutSeconds: timeoutSeconds
+        ) else {
+            return nil
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let count = Int(trimmed), count >= 0 else {
+            return nil
+        }
+        return count
     }
 
     public static func isSafeGitRef(_ ref: String) -> Bool {

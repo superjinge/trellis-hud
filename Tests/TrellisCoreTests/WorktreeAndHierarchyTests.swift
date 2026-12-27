@@ -896,6 +896,345 @@ extension TrellisCoreTestRunner {
             "Node bridge template smoke test failed (exit=\(res.exitCode)): \(res.stderr)\n\(res.stdout)"
         )
     }
+
+    public static func testTaskHierarchyOrderingSignalsWorkflowAndConcurrency() throws {
+        let project = "/tmp/hierarchy-ordering-project"
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let manifestWarningDef = WorkflowDefinition.canonicalFallback
+        var customWarnDef = WorkflowDefinition.canonicalFallback
+        customWarnDef.warning = "Custom workflow warning"
+
+        let umbrellaArtifacts = TaskArtifacts(
+            hasPrd: true,
+            hasImplContextManifest: true,
+            hasCheckContextManifest: true,
+            implContextCount: 0,
+            checkContextCount: 0
+        )
+
+        // Parent A is older (t+10), Child A1 is declared first (t+20), Child A2 is declared second (t+50 -> subtree max t+50).
+        // Standalone S is t+30 (between Parent A t+10 and Child A2 t+50 -> Parent A + children must sort BEFORE S).
+        let parentA = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-27-parent-a",
+            record: TaskRecord(
+                id: "parent-a",
+                title: "Parent A",
+                status: "planning",
+                children: ["12-27-child-a1", "12-27-child-a2"]
+            ),
+            phase: .plan,
+            phaseWarning: "Custom workflow warning; Context manifests (implement.jsonl / check.jsonl) have no real entries",
+            workflowDefinition: customWarnDef,
+            artifacts: umbrellaArtifacts,
+            mtime: baseDate.addingTimeInterval(10)
+        )
+        let childA1 = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-27-child-a1",
+            record: TaskRecord(id: "child-a1", title: "Child A1", status: "in_progress", parent: "12-27-parent-a"),
+            phase: .execute,
+            mtime: baseDate.addingTimeInterval(20)
+        )
+        let childA2 = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-27-child-a2",
+            record: TaskRecord(id: "child-a2", title: "Child A2", status: "review", parent: "12-27-parent-a"),
+            phase: .execute,
+            mtime: baseDate.addingTimeInterval(50)
+        )
+        let standalone = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-27-standalone",
+            record: TaskRecord(id: "standalone", title: "Standalone", status: "in_progress"),
+            phase: .execute,
+            mtime: baseDate.addingTimeInterval(30)
+        )
+
+        // All-done umbrella parent B with archived child -> effectivePhaseAndWarning == .finish & empty manifest warning stripped
+        let parentAllDone = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-26-parent-done",
+            record: TaskRecord(id: "parent-done", title: "Parent Done", status: "planning", children: ["12-26-child-done"]),
+            phase: .plan,
+            phaseWarning: "Context manifests (implement.jsonl / check.jsonl) have no real entries",
+            workflowDefinition: manifestWarningDef,
+            artifacts: umbrellaArtifacts,
+            mtime: baseDate.addingTimeInterval(5)
+        )
+        let childArchivedDone = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "archive/2026-12/12-26-child-done",
+            archived: true,
+            record: TaskRecord(id: "child-done", title: "Child Done", status: "completed", parent: "12-26-parent-done"),
+            phase: .archive,
+            mtime: baseDate.addingTimeInterval(6)
+        )
+
+        // Planning-only umbrella parent C -> .plan with manifest warning stripped
+        let parentPlanOnly = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-25-parent-plan",
+            record: TaskRecord(id: "parent-plan", title: "Parent Plan", status: "planning", children: ["12-25-child-plan"]),
+            phase: .plan,
+            phaseWarning: "Context manifests (implement.jsonl / check.jsonl) have no real entries",
+            workflowDefinition: manifestWarningDef,
+            artifacts: umbrellaArtifacts,
+            mtime: baseDate.addingTimeInterval(1)
+        )
+        let childPlanOnly = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "12-25-child-plan",
+            record: TaskRecord(id: "child-plan", title: "Child Plan", status: "planning", parent: "12-25-parent-plan"),
+            phase: .plan,
+            mtime: baseDate.addingTimeInterval(2)
+        )
+
+        let activeInput = [childA2, standalone, parentAllDone, childA1, parentPlanOnly, parentA, childPlanOnly]
+        let reconciled = TaskHierarchy.applyHierarchySignals(to: activeInput, archivedTasks: [childArchivedDone])
+
+        let expectedDirs = [
+            "12-27-parent-a",
+            "12-27-child-a1",
+            "12-27-child-a2",
+            "12-27-standalone",
+            "12-26-parent-done",
+            "12-25-parent-plan",
+            "12-25-child-plan",
+        ]
+        try assertTrue(
+            reconciled.map(\.dir) == expectedDirs,
+            "Expected tree order \(expectedDirs), got \(reconciled.map(\.dir))"
+        )
+
+        let byDir = Dictionary(uniqueKeysWithValues: reconciled.map { ($0.dir, $0) })
+        try assertTrue(byDir["12-27-parent-a"]?.phase == .execute, "Active umbrella parent must be .execute")
+        try assertTrue(
+            byDir["12-27-parent-a"]?.phaseWarning == "Custom workflow warning",
+            "Umbrella parent must strip manifest warning while preserving workflow warning, got \(String(describing: byDir["12-27-parent-a"]?.phaseWarning))"
+        )
+        try assertTrue(byDir["12-26-parent-done"]?.phase == .finish, "All-done umbrella parent must be .finish")
+        try assertTrue(byDir["12-26-parent-done"]?.phaseWarning == nil, "Manifest warning must be stripped for umbrella parent")
+        try assertTrue(byDir["12-25-parent-plan"]?.phase == .plan, "Planning-only umbrella parent must remain .plan")
+        try assertTrue(byDir["12-25-parent-plan"]?.phaseWarning == nil, "Manifest warning must be stripped even while .plan")
+
+        // Concurrent active children count (in_progress + review, excluding planning & archived)
+        let allWithArchived = reconciled + [childArchivedDone]
+        try assertTrue(
+            TaskHierarchy.activeChildCount(for: parentA, in: allWithArchived) == 2,
+            "Expected activeChildCount == 2 for concurrent in_progress + review children"
+        )
+        try assertTrue(
+            TaskHierarchy.activeChildCount(for: parentPlanOnly, in: allWithArchived) == 0,
+            "Planning child must not count toward activeChildCount"
+        )
+
+        // WorkflowParser step 1.3 for umbrella parent: .optional instead of .active, and 1.4 becomes .active
+        let umbrellaSteps = WorkflowParser.evaluateStepStates(for: byDir["12-25-parent-plan"]!)
+        try assertTrue(umbrellaSteps["1.3"] == .optional, "Umbrella parent step 1.3 must be .optional when manifests empty")
+        try assertTrue(umbrellaSteps["1.4"] == .active, "Umbrella parent step 1.4 must be .active once PRD exists")
+
+        // Cycle safety: A <-> B cycle never loops and never drops nodes
+        let cycA = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "cyc-a",
+            record: TaskRecord(id: "cyc-a", title: "Cycle A", status: "in_progress", children: ["cyc-b"], parent: "cyc-b"),
+            mtime: baseDate.addingTimeInterval(100)
+        )
+        let cycB = TaskSnapshot(
+            projectName: "demo",
+            projectPath: project,
+            dir: "cyc-b",
+            record: TaskRecord(id: "cyc-b", title: "Cycle B", status: "in_progress", children: ["cyc-a"], parent: "cyc-a"),
+            mtime: baseDate.addingTimeInterval(90)
+        )
+        let cycleOrdered = TaskHierarchy.orderedForDisplay([cycB, cycA])
+        try assertTrue(
+            Set(cycleOrdered.map(\.dir)) == ["cyc-a", "cyc-b"] && cycleOrdered.count == 2,
+            "Cycle-safe orderedForDisplay must preserve all nodes without looping, got \(cycleOrdered.map(\.dir))"
+        )
+    }
+
+    public static func testStartCommitSharedBranchChecklistAndSelectionPolicy() throws {
+        // 1. TaskRecord start_commit / startCommit decoding & encoding
+        let snakeJson = #"{"id":"t1","status":"in_progress","start_commit":"abc1234"}"#
+        let camelJson = #"{"id":"t2","status":"in_progress","startCommit":"def5678"}"#
+        let snakeRecord = try JSONDecoder().decode(TaskRecord.self, from: Data(snakeJson.utf8))
+        let camelRecord = try JSONDecoder().decode(TaskRecord.self, from: Data(camelJson.utf8))
+        try assertTrue(snakeRecord.startCommit == "abc1234", "Must decode start_commit")
+        try assertTrue(camelRecord.startCommit == "def5678", "Must decode startCommit")
+        let encoded = String(data: try JSONEncoder().encode(snakeRecord), encoding: .utf8) ?? ""
+        try assertTrue(encoded.contains("\"start_commit\":\"abc1234\""), "Must encode start_commit")
+
+        // 2. Real git repo: countCommitsSince + enrichTasksWithGit + shared branch / legacy child / checklist gates
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("trellis-hud-start-commit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let repo = tmp.appendingPathComponent("repo", isDirectory: true)
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        func runGit(_ args: [String]) throws -> String {
+            let res = SubprocessRunner.run(executable: "/usr/bin/git", arguments: args, currentDirectory: repo.path, timeoutSeconds: 5.0)
+            guard res.succeeded else {
+                throw Failure(message: "git \(args.joined(separator: " ")) failed: \(res.stderr)")
+            }
+            return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        _ = try runGit(["init", "-b", "main"])
+        _ = try runGit(["config", "user.email", "test@example.com"])
+        _ = try runGit(["config", "user.name", "Test User"])
+        try ".trellis/\n".write(to: repo.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "base\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        _ = try runGit(["add", ".gitignore", "README.md"])
+        _ = try runGit(["commit", "-m", "base"])
+
+        _ = try runGit(["checkout", "-b", "feature/shared"])
+        try "prior\n".write(to: repo.appendingPathComponent("prior.txt"), atomically: true, encoding: .utf8)
+        _ = try runGit(["add", "prior.txt"])
+        _ = try runGit(["commit", "-m", "prior work on branch"])
+        let startSha = try runGit(["rev-parse", "HEAD"])
+
+        try assertTrue(
+            SpecAndGitAnalyzer.countCommitsSince(projectPath: repo.path, startCommit: "--all", branch: "feature/shared") == nil,
+            "Unsafe startCommit ref must be rejected"
+        )
+        try assertTrue(
+            SpecAndGitAnalyzer.countCommitsSince(projectPath: repo.path, startCommit: startSha, branch: "feature/shared") == 0,
+            "Expected 0 commits since startSha before new commits"
+        )
+
+        let tasksRoot = repo.appendingPathComponent(".trellis/tasks", isDirectory: true)
+        try fm.createDirectory(at: tasksRoot.appendingPathComponent("12-27-start-commit-child"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tasksRoot.appendingPathComponent("12-27-legacy-child"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: tasksRoot.appendingPathComponent("12-27-checklist-task"), withIntermediateDirectories: true)
+
+        try """
+        {"id":"start-commit-child","title":"Start Commit Child","status":"in_progress","branch":"feature/shared","base_branch":"main","start_commit":"\(startSha)","parent":"12-27-epic"}
+        """.write(to: tasksRoot.appendingPathComponent("12-27-start-commit-child/task.json"), atomically: true, encoding: .utf8)
+
+        try """
+        {"id":"legacy-child","title":"Legacy Child","status":"in_progress","branch":"feature/shared","base_branch":"main","parent":"12-27-epic"}
+        """.write(to: tasksRoot.appendingPathComponent("12-27-legacy-child/task.json"), atomically: true, encoding: .utf8)
+
+        try """
+        {"id":"checklist-task","title":"Checklist Task","status":"in_progress","branch":"feature/shared","base_branch":"main","start_commit":"\(startSha)"}
+        """.write(to: tasksRoot.appendingPathComponent("12-27-checklist-task/task.json"), atomically: true, encoding: .utf8)
+        try "- [ ] Pending AC\n".write(
+            to: tasksRoot.appendingPathComponent("12-27-checklist-task/prd.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let gitCleanBefore = SpecAndGitAnalyzer.captureGitStatus(projectPath: repo.path)
+        let scannedBefore = ProjectScanner.scanActiveTasks(projectPath: repo.path)
+        let enrichedBefore = ProjectScanner.enrichTasksWithGit(scannedBefore, gitStatus: gitCleanBefore, projectPath: repo.path)
+        let beforeById = Dictionary(uniqueKeysWithValues: enrichedBefore.map { ($0.record.id, $0) })
+
+        try assertTrue(
+            beforeById["start-commit-child"]?.committedOnBranchCount == 0
+                && beforeById["start-commit-child"]?.phase == .execute,
+            "Task with start_commit and 0 commits since startSha must stay .execute"
+        )
+        try assertTrue(
+            beforeById["legacy-child"]?.committedOnBranchCount == 1
+                && beforeById["legacy-child"]?.phase == .execute,
+            "Legacy child without start_commit sharing branch with prior commits must stay .execute"
+        )
+
+        // Add a new commit after startSha on feature/shared
+        try "child work\n".write(to: repo.appendingPathComponent("child.txt"), atomically: true, encoding: .utf8)
+        _ = try runGit(["add", "child.txt"])
+        _ = try runGit(["commit", "-m", "child commit"])
+
+        let gitCleanAfter = SpecAndGitAnalyzer.captureGitStatus(projectPath: repo.path)
+        let enrichedAfter = ProjectScanner.enrichTasksWithGit(scannedBefore, gitStatus: gitCleanAfter, projectPath: repo.path)
+        let afterById = Dictionary(uniqueKeysWithValues: enrichedAfter.map { ($0.record.id, $0) })
+
+        try assertTrue(
+            afterById["start-commit-child"]?.committedOnBranchCount == 1
+                && afterById["start-commit-child"]?.phase == .finish,
+            "Child with start_commit and 1 new clean commit must promote to .finish"
+        )
+        try assertTrue(
+            afterById["legacy-child"]?.phase == .execute,
+            "Legacy child without start_commit must stay .execute even after branch commits"
+        )
+        try assertTrue(
+            afterById["checklist-task"]?.phase == .execute,
+            "Task with incomplete checklist must stay .execute even with commits since start_commit"
+        )
+
+        // Shared branch without start_commit blocks promotion even without parent; standalone task promotes
+        let normRepo = ConfigStore.normalizePath(repo.path)
+        let sharedA = TaskSnapshot(
+            projectName: "repo",
+            projectPath: normRepo,
+            dir: "shared-a",
+            record: TaskRecord(id: "shared-a", status: "in_progress", branch: "feature/shared", baseBranch: "main")
+        )
+        let sharedB = TaskSnapshot(
+            projectName: "repo",
+            projectPath: normRepo,
+            dir: "shared-b",
+            record: TaskRecord(id: "shared-b", status: "in_progress", branch: "feature/shared", baseBranch: "main")
+        )
+        let standaloneTask = TaskSnapshot(
+            projectName: "repo",
+            projectPath: normRepo,
+            dir: "solo",
+            record: TaskRecord(id: "solo", status: "in_progress", branch: "feature/solo", baseBranch: "main")
+        )
+        let sharedReduced = ProjectScanner.applyGitSignals(
+            to: [sharedA, sharedB],
+            gitStatus: gitCleanAfter,
+            branchCommitCounts: ["main..feature/shared": 2]
+        )
+        try assertTrue(
+            sharedReduced.allSatisfy { $0.phase == .execute },
+            "Shared branch tasks without start_commit must stay .execute"
+        )
+        let soloReduced = ProjectScanner.applyGitSignals(
+            to: [standaloneTask],
+            gitStatus: GitStatusSnapshot(projectPath: normRepo, branch: "feature/solo", changes: []),
+            branchCommitCounts: ["main..feature/solo": 2]
+        )
+        try assertTrue(
+            soloReduced[0].phase == .finish,
+            "Standalone task with clean committed branch and complete checklist must promote to .finish"
+        )
+
+        // 3. WorkspaceSelectionPolicy.resolvedTaskId
+        let available = ["p::parent", "p::child-a", "p::child-b"]
+        try assertTrue(
+            WorkspaceSelectionPolicy.resolvedTaskId(preferred: "p::parent", currentTaskId: "p::child-a", availableIds: available) == "p::parent",
+            "Valid preferred taskId must win over currentTaskId"
+        )
+        try assertTrue(
+            WorkspaceSelectionPolicy.resolvedTaskId(preferred: nil, currentTaskId: "p::child-a", availableIds: available) == "p::child-a",
+            "Nil preferred must fall back to valid currentTaskId"
+        )
+        try assertTrue(
+            WorkspaceSelectionPolicy.resolvedTaskId(preferred: "p::gone", currentTaskId: "p::child-b", availableIds: available) == "p::child-b",
+            "Invalid preferred must fall back to valid currentTaskId"
+        )
+        try assertTrue(
+            WorkspaceSelectionPolicy.resolvedTaskId(preferred: "p::gone", currentTaskId: "p::also-gone", availableIds: available) == "p::parent",
+            "Invalid preferred and currentTaskId must fall back to first available"
+        )
+    }
 }
 
 #if canImport(Testing)
@@ -929,5 +1268,13 @@ extension TrellisCoreTestRunner {
 
 @Test func bridgeTemplatesFindTrellisRootWithNode() throws {
     try TrellisCoreTestRunner.testBridgeTemplatesFindTrellisRootWithNode()
+}
+
+@Test func taskHierarchyOrderingSignalsWorkflowAndConcurrency() throws {
+    try TrellisCoreTestRunner.testTaskHierarchyOrderingSignalsWorkflowAndConcurrency()
+}
+
+@Test func startCommitSharedBranchChecklistAndSelectionPolicy() throws {
+    try TrellisCoreTestRunner.testStartCommitSharedBranchChecklistAndSelectionPolicy()
 }
 #endif

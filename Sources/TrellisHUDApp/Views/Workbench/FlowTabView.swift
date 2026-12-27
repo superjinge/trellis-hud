@@ -82,6 +82,7 @@ struct FlowTabView: View {
         let parentTask = TaskHierarchy.parentTask(for: task, in: store.allProjectTasks)
         let childTasks = TaskHierarchy.childTasks(for: task, in: store.allProjectTasks)
         let childrenProgress = TaskHierarchy.childrenProgress(for: task, in: store.allProjectTasks)
+        let activeChildCount = TaskHierarchy.activeChildCount(for: task, in: store.allProjectTasks)
 
         return WorkbenchCard(
             title: l10n.t("Workflow Pipeline", "工作流阶段"),
@@ -206,6 +207,7 @@ struct FlowTabView: View {
                     parent: parentTask,
                     children: childTasks,
                     progress: childrenProgress,
+                    activeChildCount: activeChildCount,
                     l10n: l10n
                 )
             }
@@ -317,6 +319,7 @@ struct FlowTabView: View {
         parent: TaskSnapshot?,
         children: [TaskSnapshot],
         progress: TaskChildrenProgress?,
+        activeChildCount: Int,
         l10n: L10n
     ) -> some View {
         HStack(spacing: 6) {
@@ -364,6 +367,14 @@ struct FlowTabView: View {
                 )
             }
 
+            if activeChildCount > 1 {
+                StatusPill(
+                    text: "\(activeChildCount) \(l10n.t("parallel", "并行"))",
+                    color: .teal,
+                    systemImage: "arrow.triangle.branch"
+                )
+            }
+
             if !children.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
@@ -385,6 +396,11 @@ struct FlowTabView: View {
                                     Circle()
                                         .fill(dotColor)
                                         .frame(width: 5.5, height: 5.5)
+                                    if !child.activeSessionIds.isEmpty {
+                                        Image(systemName: "bolt.fill")
+                                            .font(.system(size: 8.5))
+                                            .foregroundStyle(.blue)
+                                    }
                                     Text(childLabel)
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(child.archived ? .secondary : .primary)
