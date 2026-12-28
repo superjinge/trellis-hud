@@ -53,7 +53,7 @@ run_direct_build_and_test() {
 
     echo "    [2/4] trellis-card-hook (${#HOOK_SOURCES[@]} files)..."
     swiftc -Onone -g -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
-        -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
+        -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore -lsqlite3 \
         -o "$DIRECT_DIR/trellis-card-hook" \
         "${HOOK_SOURCES[@]}"
 
@@ -65,7 +65,7 @@ run_direct_build_and_test() {
         fi
         swiftc -Onone -g -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
             ${APP_PARSE_FLAG[@]+"${APP_PARSE_FLAG[@]}"} \
-            -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
+            -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore -lsqlite3 \
             -framework AppKit -framework SwiftUI -framework WebKit -framework Carbon -framework CoreServices -framework UniformTypeIdentifiers -framework UserNotifications \
             -o "$DIRECT_DIR/TrellisHUD" \
             "${APP_SOURCES[@]}"
@@ -88,7 +88,7 @@ do {
 }
 EOF
         swiftc -Onone -g -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
-            -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
+            -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore -lsqlite3 \
             -o "$DIRECT_DIR/TrellisCoreTestRunner" \
             "${TEST_SOURCES[@]}" "$HARNESS_MAIN"
         echo "    Executing TrellisCoreTestRunner..."

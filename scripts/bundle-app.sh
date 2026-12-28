@@ -36,7 +36,7 @@ build_with_direct_swiftc() {
 
     echo "    Compiling trellis-card-hook (${#HOOK_SOURCES[@]} files)..."
     swiftc -O -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
-        -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
+        -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore -lsqlite3 \
         -o "$DIRECT_DIR/trellis-card-hook" \
         "${HOOK_SOURCES[@]}"
 
@@ -49,7 +49,7 @@ build_with_direct_swiftc() {
     fi
     swiftc -O -swift-version 6 -sdk "$SDK_PATH" -target "$TARGET_TRIPLE" \
         ${APP_PARSE_FLAG[@]+"${APP_PARSE_FLAG[@]}"} \
-        -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore \
+        -I "$DIRECT_DIR" -L "$DIRECT_DIR" -lTrellisCore -lsqlite3 \
         -framework AppKit -framework SwiftUI -framework WebKit -framework Carbon -framework CoreServices -framework UniformTypeIdentifiers -framework UserNotifications \
         -o "$DIRECT_DIR/TrellisHUD" \
         "${APP_SOURCES[@]}"

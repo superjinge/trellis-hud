@@ -23,7 +23,8 @@ let package = Package(
     targets: [
         .target(
             name: "TrellisCore",
-            path: "Sources/TrellisCore"
+            path: "Sources/TrellisCore",
+            linkerSettings: [.linkedLibrary("sqlite3")]
         ),
         .executableTarget(
             name: "TrellisHookCLI",

@@ -13,7 +13,31 @@ public enum MemoryReader: Sendable {
         let item: MemorySessionItem
     }
 
+    private struct AntigravityParsedHeader: Sendable {
+        let id: String
+        let title: String?
+        let explicitCwd: String?
+        let inferredCwd: String?
+        let createdAt: Date
+        let updatedAt: Date
+        let filePath: String
+        let excerpts: [MemoryExcerpt]
+        let hasUserInput: Bool
+    }
+
+    private struct CachedAntigravityHeader: Sendable {
+        let mtime: Date
+        let header: AntigravityParsedHeader
+    }
+
     private static let headerCache = OSAllocatedUnfairLock(initialState: [String: CachedSessionHeader]())
+    private static let antigravityHeaderCache = OSAllocatedUnfairLock(initialState: [String: CachedAntigravityHeader]())
+
+    public static func clearCache() {
+        headerCache.withLock { $0.removeAll() }
+        antigravityHeaderCache.withLock { $0.removeAll() }
+        AntigravitySummaryStore.clearCache()
+    }
 
     // MARK: - Workspace Journals
 
@@ -250,6 +274,22 @@ public enum MemoryReader: Sendable {
         }
     }
 
+    private static func cachedAntigravityHeader(path: String, mtime: Date) -> AntigravityParsedHeader? {
+        antigravityHeaderCache.withLock { cache in
+            guard let entry = cache[path], entry.mtime == mtime else { return nil }
+            return entry.header
+        }
+    }
+
+    private static func storeAntigravityHeader(path: String, mtime: Date, header: AntigravityParsedHeader) {
+        antigravityHeaderCache.withLock { cache in
+            if cache.count >= maxHeaderCacheEntries {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[path] = CachedAntigravityHeader(mtime: mtime, header: header)
+        }
+    }
+
     // MARK: - Local Platform Adapters
 
     private static func scanAntigravitySessions(
@@ -266,7 +306,7 @@ public enum MemoryReader: Sendable {
         roots.append((home as NSString).appendingPathComponent(".gemini/antigravity-cli/brain"))
         roots.append((home as NSString).appendingPathComponent(".gemini/antigravity-ide/brain"))
 
-        var candidates: [(id: String, path: String, mtime: Date)] = []
+        var candidates: [(id: String, path: String, mtime: Date, brainRoot: String)] = []
         var seenIds = Set<String>()
 
         for root in roots {
@@ -287,18 +327,52 @@ public enum MemoryReader: Sendable {
                       values.isRegularFile == true
                 else { continue }
                 let mtime = values.contentModificationDate ?? .distantPast
-                candidates.append((convId, transcriptURL.path, mtime))
+                candidates.append((convId, transcriptURL.path, mtime, root))
             }
         }
 
         candidates.sort { $0.mtime > $1.mtime }
         var items: [MemorySessionItem] = []
         var repoRootCache: [String: String?] = [:]
+        var summaryCatalogs: [String: [String: AntigravitySummaryMeta]] = [:]
+        var parsedBudget = 0
+        let maxParsedBudget = max(limit * 4, 80)
 
-        for cand in candidates.prefix(max(limit * 4, 80)) {
-            let item: MemorySessionItem
-            if let hit = cachedHeader(path: cand.path, mtime: cand.mtime) {
-                item = hit
+        for cand in candidates {
+            let catalog: [String: AntigravitySummaryMeta]
+            if let loaded = summaryCatalogs[cand.brainRoot] {
+                catalog = loaded
+            } else {
+                let loaded = AntigravitySummaryStore.loadCatalog(forBrainRoot: cand.brainRoot)
+                summaryCatalogs[cand.brainRoot] = loaded
+                catalog = loaded
+            }
+
+            let meta = catalog[cand.id]
+            if meta?.isSubagent == true {
+                continue
+            }
+
+            let dbMatchedCwd: String?
+            if let dbWorkspaces = meta?.workspaces, !dbWorkspaces.isEmpty {
+                if !family.isEmpty {
+                    guard let matched = dbWorkspaces.first(where: { WorktreeResolver.isPath($0, inNormalizedFamily: family) }) else {
+                        continue
+                    }
+                    dbMatchedCwd = matched
+                } else {
+                    dbMatchedCwd = dbWorkspaces.first
+                }
+            } else {
+                dbMatchedCwd = nil
+            }
+
+            if parsedBudget >= maxParsedBudget { break }
+            parsedBudget += 1
+
+            let header: AntigravityParsedHeader
+            if let hit = cachedAntigravityHeader(path: cand.path, mtime: cand.mtime) {
+                header = hit
             } else {
                 guard let parsed = parseAntigravitySessionHeader(
                     id: cand.id,
@@ -308,15 +382,39 @@ public enum MemoryReader: Sendable {
                 ) else {
                     continue
                 }
-                item = parsed
-                storeHeader(path: cand.path, mtime: cand.mtime, item: item)
+                header = parsed
+                storeAntigravityHeader(path: cand.path, mtime: cand.mtime, header: header)
             }
 
-            if !family.isEmpty {
-                guard let cwd = item.cwd, WorktreeResolver.isPath(cwd, inNormalizedFamily: family) else { continue }
+            guard header.hasUserInput else { continue }
+
+            let resolvedCwd: String?
+            if let dbMatchedCwd {
+                resolvedCwd = dbMatchedCwd
+            } else {
+                let fallbackCwd = header.explicitCwd ?? header.inferredCwd
+                if !family.isEmpty {
+                    guard let cwd = fallbackCwd, WorktreeResolver.isPath(cwd, inNormalizedFamily: family) else {
+                        continue
+                    }
+                    resolvedCwd = cwd
+                } else {
+                    resolvedCwd = fallbackCwd
+                }
             }
 
-            items.append(item)
+            items.append(
+                MemorySessionItem(
+                    id: header.id,
+                    platform: .antigravity,
+                    title: header.title ?? meta?.title,
+                    cwd: resolvedCwd,
+                    createdAt: header.createdAt,
+                    updatedAt: header.updatedAt,
+                    filePath: header.filePath,
+                    excerpts: header.excerpts
+                )
+            )
             if items.count >= limit { break }
         }
 
@@ -740,7 +838,7 @@ public enum MemoryReader: Sendable {
         path: String,
         mtime: Date,
         repoRootCache: inout [String: String?]
-    ) -> MemorySessionItem? {
+    ) -> AntigravityParsedHeader? {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
 
@@ -753,6 +851,7 @@ public enum MemoryReader: Sendable {
         var totalVotes = 0
         var title: String?
         var excerpts: [MemoryExcerpt] = []
+        var hasUserInput = false
         var remainder = Data()
         var reachedEOF = false
 
@@ -780,6 +879,7 @@ public enum MemoryReader: Sendable {
                 if type == "USER_INPUT" {
                     let cleaned = extractUserRequestText(content)
                     if !cleaned.isEmpty {
+                        hasUserInput = true
                         if title == nil { title = firstLineSummary(cleaned) }
                         if excerpts.count < 2 {
                             excerpts.append(MemoryExcerpt(role: "user", snippet: String(cleaned.prefix(220))))
@@ -838,15 +938,16 @@ public enum MemoryReader: Sendable {
             }
         }
 
-        return MemorySessionItem(
+        return AntigravityParsedHeader(
             id: id,
-            platform: .antigravity,
             title: title,
-            cwd: explicitCwd ?? topVotedCwd(cwdVotes),
+            explicitCwd: explicitCwd,
+            inferredCwd: topVotedCwd(cwdVotes),
             createdAt: createdAt ?? mtime,
             updatedAt: mtime,
             filePath: path,
-            excerpts: excerpts
+            excerpts: excerpts,
+            hasUserInput: hasUserInput
         )
     }
 
@@ -1050,7 +1151,14 @@ public enum MemoryReader: Sendable {
                             if fm.fileExists(atPath: cur.appendingPathComponent(".trellis").path)
                                 || fm.fileExists(atPath: cur.appendingPathComponent(".git").path)
                             {
-                                found = cur.path
+                                var resolvedRoot = cur
+                                if resolvedRoot.lastPathComponent == ".trellis" {
+                                    let parent = resolvedRoot.deletingLastPathComponent()
+                                    if parent.path != resolvedRoot.path {
+                                        resolvedRoot = parent
+                                    }
+                                }
+                                found = resolvedRoot.path
                                 break
                             }
                             cur = cur.deletingLastPathComponent()

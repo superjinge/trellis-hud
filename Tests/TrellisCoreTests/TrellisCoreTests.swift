@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 @testable import TrellisCore
 
 #if canImport(Testing)
@@ -1152,6 +1153,125 @@ public enum TrellisCoreTestRunner {
         try expect(latestOne.count == 1 && latestOne[0].snippet == "好的，我来检查。", "maxTurns must retain the most recent turn")
     }
 
+    public static func testMemoryReaderAntigravityMultiWorkspaceSubagentFilterAndDotTrellisRoot() throws {
+        MemoryReader.clearCache()
+        defer { MemoryReader.clearCache() }
+
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("trellis-hud-agy-db-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let repoA = tmp.appendingPathComponent("his_v5", isDirectory: true)
+        let repoB = tmp.appendingPathComponent("his-deploy-docs", isDirectory: true)
+        let repoC = tmp.appendingPathComponent("unrelated-repo", isDirectory: true)
+        try fm.createDirectory(at: repoA.appendingPathComponent(".trellis/.git"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: repoB.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: repoC.appendingPathComponent(".git"), withIntermediateDirectories: true)
+
+        let normA = ConfigStore.normalizePath(repoA.path)
+        let normB = ConfigStore.normalizePath(repoB.path)
+        let normC = ConfigStore.normalizePath(repoC.path)
+
+        let docsFile = repoB.appendingPathComponent("deploy.md")
+        let noiseFile = repoC.appendingPathComponent("noise.txt")
+        let dotTrellisTaskFile = repoA.appendingPathComponent(".trellis/tasks/demo/design.md")
+        try "# Deploy\n".write(to: docsFile, atomically: true, encoding: .utf8)
+        try "noise\n".write(to: noiseFile, atomically: true, encoding: .utf8)
+        try fm.createDirectory(at: dotTrellisTaskFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "# Design\n".write(to: dotTrellisTaskFile, atomically: true, encoding: .utf8)
+
+        let fakeHome = tmp.appendingPathComponent("home", isDirectory: true)
+        let agyRoot = fakeHome.appendingPathComponent(".gemini/antigravity", isDirectory: true)
+        let brainRoot = agyRoot.appendingPathComponent("brain", isDirectory: true)
+        try fm.createDirectory(at: brainRoot, withIntermediateDirectories: true)
+
+        func writeTranscript(_ convId: String, lines: [String]) throws {
+            let logsDir = brainRoot.appendingPathComponent("\(convId)/.system_generated/logs", isDirectory: true)
+            try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            try (lines.joined(separator: "\n") + "\n").write(
+                to: logsDir.appendingPathComponent("transcript.jsonl"),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
+
+        // 1. Multi-workspace session whose transcript only reads repoB & repoC, but DB binds [repoA, repoB]
+        try writeTranscript("conv-multi", lines: [
+            #"{"type":"USER_INPUT","created_at":"2026-12-28T02:24:33Z","content":"<USER_REQUEST>Review 2889 deploy docs</USER_REQUEST>"}"#,
+            """
+            {"type":"PLANNER_RESPONSE","created_at":"2026-12-28T02:25:00Z","content":"Checking deploy docs.","tool_calls":[{"name":"read_file","args":{"Path":"\(docsFile.path)"}},{"name":"read_file","args":{"Path":"\(noiseFile.path)"}}]}
+            """,
+        ])
+
+        // 2. DB-marked subagent (even if it has USER_INPUT, must be filtered out)
+        try writeTranscript("conv-sub-db", lines: [
+            #"{"type":"USER_INPUT","created_at":"2026-12-28T04:12:00Z","content":"<USER_REQUEST>Subagent brief</USER_REQUEST>"}"#,
+        ])
+
+        // 3. Non-DB subagent / empty-dialogue session touching repoA/.trellis (no USER_INPUT)
+        try writeTranscript("conv-sub-nodb", lines: [
+            #"{"type":"SYSTEM_MESSAGE","created_at":"2026-12-28T04:13:00Z","content":"<SYSTEM_MESSAGE>Swarm worker</SYSTEM_MESSAGE>"}"#,
+            """
+            {"type":"PLANNER_RESPONSE","created_at":"2026-12-28T04:14:00Z","tool_calls":[{"name":"read_file","args":{"Path":"\(dotTrellisTaskFile.path)"}}]}
+            """,
+        ])
+
+        // 4. Normal top-level session not in DB, touching repoA/.trellis/.git
+        try writeTranscript("conv-dot-trellis", lines: [
+            #"{"type":"USER_INPUT","created_at":"2026-12-28T04:15:00Z","content":"<USER_REQUEST>Inspect .trellis task</USER_REQUEST>"}"#,
+            """
+            {"type":"PLANNER_RESPONSE","created_at":"2026-12-28T04:16:00Z","content":"Reading task design.","tool_calls":[{"name":"read_file","args":{"Path":"\(dotTrellisTaskFile.path)"}}]}
+            """,
+        ])
+
+        // Seed WAL-mode conversation_summaries.db and close cleanly (like antigravity-cli without -wal/-shm)
+        let dbPath = agyRoot.appendingPathComponent("conversation_summaries.db").path
+        var db: OpaquePointer?
+        try expect(sqlite3_open(dbPath, &db) == SQLITE_OK && db != nil, "Failed to create test SQLite DB")
+        let wsJson = String(data: try JSONSerialization.data(withJSONObject: [
+            URL(fileURLWithPath: normA).absoluteString,
+            URL(fileURLWithPath: normB).absoluteString,
+        ]), encoding: .utf8)!
+        let escWs = wsJson.replacingOccurrences(of: "'", with: "''")
+        let setupSQL = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO conversation_summaries VALUES ('conv-multi', 'Deploy Docs Review', '\(escWs)', '', 0);
+        INSERT INTO conversation_summaries VALUES ('conv-sub-db', '', '\(escWs)', 'conv-multi', 1);
+        """
+        try expect(sqlite3_exec(db, setupSQL, nil, nil, nil) == SQLITE_OK, "Failed to seed conversation_summaries.db")
+        sqlite3_close(db)
+
+        // Verify repoA finds conv-multi (with cwd == normA) and conv-dot-trellis (with cwd == normA, NOT .trellis)
+        let sessionsA = MemoryReader.scanLocalSessions(projectPath: normA, limit: 20, homeDirectory: fakeHome.path)
+        let idsA = Set(sessionsA.map(\.id))
+        try expect(idsA == Set(["conv-multi", "conv-dot-trellis"]), "Expected conv-multi & conv-dot-trellis for repoA, got \(idsA)")
+        try expect(sessionsA.first(where: { $0.id == "conv-multi" })?.cwd == normA, "Multi-workspace session must resolve cwd to repoA when scanning repoA")
+        try expect(sessionsA.first(where: { $0.id == "conv-dot-trellis" })?.cwd == normA, "Standalone .trellis/.git must normalize cwd to repoA")
+
+        // Immediately scan repoB (tests cache isolation): conv-multi must now report cwd == normB
+        let sessionsB = MemoryReader.scanLocalSessions(projectPath: normB, limit: 20, homeDirectory: fakeHome.path)
+        try expect(sessionsB.map(\.id) == ["conv-multi"], "Expected only conv-multi for repoB, got \(sessionsB.map(\.id))")
+        try expect(sessionsB.first?.cwd == normB, "Multi-workspace session must resolve cwd to repoB when scanning repoB")
+
+        // Unrelated repoC must NOT pick up conv-multi despite its stray read_file
+        let sessionsC = MemoryReader.scanLocalSessions(projectPath: normC, limit: 20, homeDirectory: fakeHome.path)
+        try expect(sessionsC.isEmpty, "Expected 0 sessions for unrelated repoC, got \(sessionsC.map(\.id))")
+
+        // Corrupt DB must degrade silently back to JSONL voting without crashing
+        MemoryReader.clearCache()
+        try "corrupt-sqlite-bytes".write(toFile: dbPath, atomically: true, encoding: .utf8)
+        let degradedA = MemoryReader.scanLocalSessions(projectPath: normA, limit: 20, homeDirectory: fakeHome.path)
+        try expect(degradedA.map(\.id) == ["conv-dot-trellis"], "Corrupt DB fallback should keep conv-dot-trellis and drop subagents, got \(degradedA.map(\.id))")
+    }
+
     public static func testLaunchAtLoginManagerWriteReadAndDisablePlist() throws {
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-hud-login-\(UUID().uuidString)", isDirectory: true)
@@ -1353,6 +1473,7 @@ public enum TrellisCoreTestRunner {
         try testGitSignalsPromoteCommittedCleanTaskToFinishAndEvaluateSteps()
         try testAntigravityHookInstallerPathAndPayloadParsing()
         try testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript()
+        try testMemoryReaderAntigravityMultiWorkspaceSubagentFilterAndDotTrellisRoot()
         try testLaunchAtLoginManagerWriteReadAndDisablePlist()
         try testLaunchAtLoginManagerGuardsRawBinaryAndSyncsMovedApp()
         try testLaunchAtLoginManagerParsesLaunchctlDisabledState()
@@ -2045,6 +2166,10 @@ public enum TrellisCoreTestRunner {
 
 @Test func memoryReaderExtractsQuotedAntigravityCwdAndPiTranscript() throws {
     try TrellisCoreTestRunner.testMemoryReaderExtractsQuotedAntigravityCwdAndPiTranscript()
+}
+
+@Test func memoryReaderAntigravityMultiWorkspaceSubagentFilterAndDotTrellisRoot() throws {
+    try TrellisCoreTestRunner.testMemoryReaderAntigravityMultiWorkspaceSubagentFilterAndDotTrellisRoot()
 }
 
 @Test func launchAtLoginManagerWriteReadAndDisablePlist() throws {
