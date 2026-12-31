@@ -74,10 +74,7 @@ struct HistoryTabView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     TextField(
-                        l10n.t(
-                            "Search archived tasks, journals, and trellis mem…",
-                            "搜索已归档任务、开发日志与 trellis mem 会话…"
-                        ),
+                        l10n.t("Search…", "搜索…"),
                         text: $searchText
                     )
                     .textFieldStyle(.plain)
@@ -273,21 +270,13 @@ struct HistoryTabView: View {
 
         return Group {
             if store.isLoadingHistory && !hasAny {
-                VStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(l10n.t("Loading history…", "正在加载历史记录…"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !hasAny {
                 EmptyStatePlaceholder(
                     systemImage: "clock.arrow.circlepath",
-                    title: l10n.t("No Matching History", "暂无匹配的历史记录"),
-                    subtitle: l10n.t(
-                        "Try a broader search term or switch source / platform filters.",
-                        "请尝试更宽泛的关键词，或切换来源与平台筛选。"
-                    )
+                    title: l10n.t("No Matching History", "暂无匹配记录")
                 )
             } else {
                 ScrollView {
@@ -296,7 +285,12 @@ struct HistoryTabView: View {
                             let grouped = Dictionary(grouping: filteredArchived) { archiveMonth(for: $0, l10n: l10n) }
                             let months = grouped.keys.sorted(by: >)
                             ForEach(months, id: \.self) { month in
-                                sectionHeader(l10n.t("Archived · \(month)", "归档 · \(month)"), count: grouped[month]?.count ?? 0)
+                                sectionHeader(
+                                    sourceFilter == .archived
+                                        ? month
+                                        : l10n.t("Archived · \(month)", "归档 · \(month)"),
+                                    count: grouped[month]?.count ?? 0
+                                )
                                 ForEach(grouped[month] ?? []) { task in
                                     archivedRow(task, l10n: l10n)
                                 }
@@ -304,14 +298,18 @@ struct HistoryTabView: View {
                         }
 
                         if showJournals && !filteredJournals.isEmpty {
-                            sectionHeader(l10n.t("Workspace Journals", "开发日志"), count: filteredJournals.count)
+                            if sourceFilter == .all {
+                                sectionHeader(l10n.t("Workspace Journals", "开发日志"), count: filteredJournals.count)
+                            }
                             ForEach(filteredJournals) { journal in
                                 journalRow(journal, l10n: l10n)
                             }
                         }
 
                         if showMem && !filteredMemory.isEmpty {
-                            sectionHeader(l10n.t("Trellis Mem Sessions", "Trellis Mem 会话"), count: filteredMemory.count)
+                            if sourceFilter == .all {
+                                sectionHeader(l10n.t("Trellis Mem Sessions", "Trellis Mem 会话"), count: filteredMemory.count)
+                            }
                             ForEach(filteredMemory) { session in
                                 memoryRow(session, l10n: l10n)
                             }
@@ -527,11 +525,7 @@ struct HistoryTabView: View {
 
             EmptyStatePlaceholder(
                 systemImage: "doc.text.magnifyingglass",
-                title: l10n.t("Select a History Entry", "选择一条历史记录"),
-                subtitle: l10n.t(
-                    "Choose an archived task, developer journal, or cross-platform trellis mem session on the left.",
-                    "在左侧选择已归档任务、开发日志或跨平台 trellis mem 会话以查看完整内容。"
-                )
+                title: l10n.t("Select an Entry", "选择历史记录")
             )
             .frame(maxHeight: .infinity)
         }
@@ -544,7 +538,9 @@ struct HistoryTabView: View {
                 Text("\(journal.developer) · \(journal.fileName)")
                     .font(.system(size: 12.5, weight: .semibold))
                     .lineLimit(1)
-                StatusPill(text: "\(journal.lineCount)L", color: .secondary)
+                Text("\(journal.lineCount)L")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 Button {
                     store.openInEditor(path: journal.filePath)
@@ -563,14 +559,11 @@ struct HistoryTabView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(l10n.t(
-                        "Updated \(HUDVisuals.shortDate(journal.mtime)) · \(HUDVisuals.abbreviateHome(journal.filePath))",
-                        "更新于 \(HUDVisuals.shortDate(journal.mtime)) · \(HUDVisuals.abbreviateHome(journal.filePath))"
-                    ))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    Text(HUDVisuals.shortDate(journal.mtime))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(HUDVisuals.abbreviateHome(journal.filePath))
 
                     MarkdownRendererView(
                         markdown: journal.content.isEmpty ? journal.preview : journal.content,
@@ -726,37 +719,29 @@ private struct ArchivedTaskPreviewPane: View {
 
             case .document(let relPath):
                 if isLoading {
-                    VStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(l10n.t("Loading \(relPath)…", "正在加载 \(relPath)…"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     let baseFilePath = URL(fileURLWithPath: task.taskDirectoryPath)
                         .appendingPathComponent(relPath)
                         .path
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            scrollableTaskHeader(l10n: l10n)
-                            Divider().opacity(0.45)
-                            MarkdownRendererView(
-                                markdown: loadedContent,
-                                isChinese: l10n.isChinese,
-                                onOpenURL: { url in
-                                    store.handleMarkdownLink(
-                                        url,
-                                        baseFilePath: baseFilePath,
-                                        currentTask: task,
-                                        onSelectTaskDoc: { targetRelPath in
-                                            selectedChoice = .document(targetRelPath)
-                                        }
-                                    )
-                                }
-                            )
-                            .equatable()
-                        }
+                        MarkdownRendererView(
+                            markdown: loadedContent,
+                            isChinese: l10n.isChinese,
+                            onOpenURL: { url in
+                                store.handleMarkdownLink(
+                                    url,
+                                    baseFilePath: baseFilePath,
+                                    currentTask: task,
+                                    onSelectTaskDoc: { targetRelPath in
+                                        selectedChoice = .document(targetRelPath)
+                                    }
+                                )
+                            }
+                        )
+                        .equatable()
                         .padding(14)
                     }
                 }
@@ -785,24 +770,21 @@ private struct ArchivedTaskPreviewPane: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
+            let metaParts: [String] = [
+                task.record.completedAt.flatMap { $0.isEmpty ? nil : $0 },
+                task.totalChecklistCount > 0 ? "\(task.completedChecklistCount)/\(task.totalChecklistCount)" : nil,
+            ].compactMap { $0 }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    StatusPill(text: l10n.t("Archived", "已归档"), color: .green, systemImage: "archivebox.fill")
                     StatusPill(text: task.record.priority, color: .secondary)
                     if let branch = task.record.branch, !branch.isEmpty {
                         StatusPill(text: branch, color: .blue, systemImage: "arrow.triangle.branch")
                     }
-                    if let completed = task.record.completedAt, !completed.isEmpty {
-                        StatusPill(text: completed, color: .secondary)
-                    }
-                    if task.totalChecklistCount > 0 {
-                        StatusPill(
-                            text: l10n.t(
-                                "\(task.completedChecklistCount)/\(task.totalChecklistCount) checks",
-                                "\(task.completedChecklistCount)/\(task.totalChecklistCount) 项清单"
-                            ),
-                            color: .green
-                        )
+                    if !metaParts.isEmpty {
+                        Text(metaParts.joined(separator: " · "))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -898,12 +880,10 @@ private struct ArchivedTaskPreviewPane: View {
             }
         }
         if task.record.description.isEmpty && task.excerpt.isEmpty && task.record.notes.isEmpty && task.checklist.isEmpty {
-            Text(l10n.t(
-                "No summary metadata stored for this archived task. Select a document pill above to read full Markdown files.",
-                "该归档任务暂无摘要信息，请点击上方文档标签查看完整 Markdown 文档。"
-            ))
-            .font(.system(size: 12))
-            .foregroundStyle(.secondary)
+            EmptyStatePlaceholder(
+                systemImage: "doc.text",
+                title: l10n.t("No Summary", "暂无摘要")
+            )
         }
     }
 }
@@ -1000,43 +980,31 @@ private struct MemorySessionPreviewPane: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
-                        Text(session.id)
-                            .font(.system(size: 10, design: .monospaced))
+                    let sessionMeta: [String] = [
+                        session.cwd.flatMap { $0.isEmpty ? nil : HUDVisuals.abbreviateHome($0) },
+                        (session.updatedAt ?? session.createdAt).map { HUDVisuals.shortDate($0) },
+                        !transcriptTurns.isEmpty ? l10n.t("\(transcriptTurns.count) turns", "\(transcriptTurns.count) 轮对话") : nil,
+                    ].compactMap { $0 }
+
+                    if !sessionMeta.isEmpty {
+                        Text(sessionMeta.joined(separator: " · "))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if let cwd = session.cwd, !cwd.isEmpty {
-                            StatusPill(text: HUDVisuals.abbreviateHome(cwd), color: .secondary, systemImage: "folder")
-                        }
-                        if let updated = session.updatedAt ?? session.createdAt {
-                            StatusPill(text: HUDVisuals.shortDate(updated), color: .secondary)
-                        }
-                        if !transcriptTurns.isEmpty {
-                            StatusPill(
-                                text: l10n.t("\(transcriptTurns.count) turns", "\(transcriptTurns.count) 轮对话"),
-                                color: .blue
-                            )
-                        }
+                            .help(session.id)
+
+                        Divider().opacity(0.4)
                     }
 
-                    Divider().opacity(0.4)
-
                     if isLoading && displayedExcerpts.isEmpty {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(l10n.t("Loading session dialogue…", "正在加载会话对话…"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 12)
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.vertical, 12)
                     } else if displayedExcerpts.isEmpty {
-                        Text(l10n.t(
-                            "No dialogue messages found in this session file.",
-                            "该会话文件中暂无可展示的对话消息。"
-                        ))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        Text(l10n.t("No messages", "暂无对话内容"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(displayedExcerpts.enumerated()), id: \.offset) { idx, excerpt in
                             let roleLower = excerpt.role.lowercased()

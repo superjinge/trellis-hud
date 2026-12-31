@@ -67,10 +67,9 @@ public struct L10n: Sendable, Equatable {
 
     public func stepRequirementLabel(_ requirement: WorkflowStepRequirement) -> String? {
         switch requirement {
-        case .required: return t("required", "必选")
+        case .required, .info: return nil
         case .optional: return t("optional", "可选")
         case .onDemand: return t("on demand", "按需")
-        case .info: return nil
         }
     }
 

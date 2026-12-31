@@ -646,18 +646,27 @@ struct MarkdownRendererView: View, Equatable {
     let markdown: String
     var collapseSectionsByDefault: Bool = false
     var isChinese: Bool = false
+    var hiddenFrontmatterKeys: Set<String> = []
     var onOpenURL: ((URL) -> Bool)? = nil
 
     nonisolated static func == (lhs: MarkdownRendererView, rhs: MarkdownRendererView) -> Bool {
         lhs.markdown == rhs.markdown
             && lhs.collapseSectionsByDefault == rhs.collapseSectionsByDefault
             && lhs.isChinese == rhs.isChinese
+            && lhs.hiddenFrontmatterKeys == rhs.hiddenFrontmatterKeys
     }
 
     var body: some View {
         let doc = MarkdownDocumentCache.document(for: markdown)
+        let visibleFrontmatter: [MarkdownDocument.FrontmatterEntry] = {
+            guard !hiddenFrontmatterKeys.isEmpty, !doc.frontmatter.isEmpty else {
+                return doc.frontmatter
+            }
+            let hiddenKeys = Set(hiddenFrontmatterKeys.map { $0.lowercased() })
+            return doc.frontmatter.filter { !hiddenKeys.contains($0.key.lowercased()) }
+        }()
         Group {
-            if doc.frontmatter.isEmpty && doc.leadingBlocks.isEmpty && doc.sections.isEmpty {
+            if visibleFrontmatter.isEmpty && doc.leadingBlocks.isEmpty && doc.sections.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "doc.text")
                         .font(.title3)
@@ -669,8 +678,8 @@ struct MarkdownRendererView: View, Equatable {
                 .frame(maxWidth: .infinity, minHeight: 80)
             } else {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if !doc.frontmatter.isEmpty {
-                        FrontmatterBar(entries: doc.frontmatter)
+                    if !visibleFrontmatter.isEmpty {
+                        FrontmatterBar(entries: visibleFrontmatter)
                     }
 
                     ForEach(doc.leadingBlocks) { block in
@@ -755,23 +764,16 @@ private struct CollapsibleH2Section: View {
             .padding(.top, 6)
             .padding(.leading, 4)
         } label: {
-            HStack(spacing: 6) {
-                InlineMarkdownText(section.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 4)
-                if !isExpanded && !section.blocks.isEmpty {
-                    Text(isChinese ? "\(section.blocks.count) 块" : "\(section.blocks.count) blocks")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+            InlineMarkdownText(section.title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isExpanded.toggle()
+                    }
                 }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.14)) {
-                    isExpanded.toggle()
-                }
-            }
         }
         .padding(.top, 4)
     }
@@ -920,9 +922,11 @@ struct MarkdownCodeBlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Text(language?.lowercased() ?? "code")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                if let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
+                    Text(lang.lowercased())
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button {
                     copyToPasteboard()

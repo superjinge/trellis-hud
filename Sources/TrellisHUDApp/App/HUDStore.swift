@@ -880,6 +880,12 @@ public final class HUDStore {
         selectedTab = .docsSpecs
     }
 
+    public func openTaskDocInDocsTab(_ relativePath: String) {
+        loadDocument(relativePath)
+        docsSubMode = .taskDocs
+        selectedTab = .docsSpecs
+    }
+
     /// Routes Markdown links safely in-app so schemeless relative URLs NEVER leak to macOS Finder (`-50` paramErr).
     /// Returns `true` when handled internally (or gracefully suppressed with toast), `false` when SwiftUI should delegate
     /// to the system browser (`http`, `https`, `mailto`).

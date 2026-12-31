@@ -17,7 +17,9 @@ struct FlowTabView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     if let task = store.selectedTask {
                         pipelineCard(task: task, l10n: l10n)
-                        checklistOrArtifactCard(task: task, l10n: l10n)
+                        if task.totalChecklistCount > 0 || !task.record.subtasks.isEmpty {
+                            checklistAndSubtasksCard(task: task, l10n: l10n)
+                        }
                     } else {
                         noTaskCard(l10n: l10n)
                     }
@@ -51,21 +53,26 @@ struct FlowTabView: View {
 
     private func noTaskCard(l10n: L10n) -> some View {
         WorkbenchCard {
-            EmptyStatePlaceholder(
-                systemImage: "tray",
-                title: store.selectedProject == nil
-                    ? l10n.t("No Watched Project", "暂无监听项目")
-                    : l10n.t("No Active Trellis Task", "暂无进行中的 Trellis 任务"),
-                subtitle: store.selectedProject == nil
-                    ? l10n.t(
-                        "Open Settings to add a folder containing .trellis projects.",
-                        "请打开设置添加包含 .trellis 项目的文件夹。"
+            if store.selectedProject == nil {
+                VStack(spacing: 8) {
+                    EmptyStatePlaceholder(
+                        systemImage: "tray",
+                        title: l10n.t("No Watched Project", "暂无监听项目")
                     )
-                    : l10n.t(
-                        "Start a task in \(store.selectedProject?.name ?? "your repo") with trellis task create, or inspect Git & Specs below.",
-                        "在 \(store.selectedProject?.name ?? "当前仓库") 中运行 trellis task create 创建任务，或在下方查看 Git 与规范状态。"
-                    )
-            )
+                    Button(l10n.t("Add Folder…", "添加目录…")) {
+                        store.addRootFolderInteractive()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.bottom, 8)
+            } else {
+                EmptyStatePlaceholder(
+                    systemImage: "tray",
+                    title: l10n.t("No Active Task", "暂无进行中任务"),
+                    subtitle: "trellis task create"
+                )
+            }
         }
     }
 
@@ -214,50 +221,39 @@ struct FlowTabView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    artifactChip(l10n.t("PRD", "需求 PRD"), ready: task.artifacts.hasPrd)
+                    artifactChip(l10n.t("PRD", "需求 PRD"), ready: task.artifacts.hasPrd, docPath: "prd.md")
                     if task.workflowDefinition.requiresContextCuration || task.artifacts.hasDesign {
-                        artifactChip(l10n.t("Design", "设计"), ready: task.artifacts.hasDesign)
+                        artifactChip(l10n.t("Design", "设计"), ready: task.artifacts.hasDesign, docPath: "design.md")
                     }
                     if task.workflowDefinition.requiresContextCuration || task.artifacts.hasImplement {
-                        artifactChip(l10n.t("Implement", "实施"), ready: task.artifacts.hasImplement)
+                        artifactChip(l10n.t("Implement", "实施"), ready: task.artifacts.hasImplement, docPath: "implement.md")
                     }
                     if task.artifacts.researchCount > 0 {
-                        StatusPill(text: l10n.t("Research ×\(task.artifacts.researchCount)", "调研 ×\(task.artifacts.researchCount)"), color: .secondary)
+                        let firstResearch = task.artifacts.documentPaths.first {
+                            $0.lowercased().hasPrefix("research/")
+                        }
+                        if let firstResearch {
+                            Button {
+                                store.openTaskDocInDocsTab(firstResearch)
+                            } label: {
+                                StatusPill(
+                                    text: l10n.t("Research ×\(task.artifacts.researchCount)", "调研 ×\(task.artifacts.researchCount)"),
+                                    color: .secondary
+                                )
+                            }
+                            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                        } else {
+                            StatusPill(
+                                text: l10n.t("Research ×\(task.artifacts.researchCount)", "调研 ×\(task.artifacts.researchCount)"),
+                                color: .secondary
+                            )
+                        }
                     }
                     if task.artifacts.implContextCount > 0 {
                         StatusPill(text: l10n.t("Impl Ctx \(task.artifacts.implContextCount)", "实施上下文 \(task.artifacts.implContextCount)"), color: .secondary)
                     }
                     if task.artifacts.checkContextCount > 0 {
                         StatusPill(text: l10n.t("Check Ctx \(task.artifacts.checkContextCount)", "校验上下文 \(task.artifacts.checkContextCount)"), color: .secondary)
-                    }
-                    if let wtPath = task.resolvedWorktreePath {
-                        let wtName = URL(fileURLWithPath: wtPath).lastPathComponent
-                        if task.worktreeExists == false {
-                            StatusPill(
-                                text: l10n.t("WT missing · \(wtName)", "工作树缺失 · \(wtName)"),
-                                color: .orange,
-                                systemImage: "exclamationmark.triangle"
-                            )
-                            .help(l10n.t(
-                                "Task worktree not found on disk: \(HUDVisuals.abbreviateHome(wtPath))",
-                                "任务登记的工作树目录不存在：\(HUDVisuals.abbreviateHome(wtPath))"
-                            ))
-                        } else {
-                            Button {
-                                store.revealInFinder(path: wtPath)
-                            } label: {
-                                StatusPill(
-                                    text: l10n.t("WT · \(wtName)", "工作树 · \(wtName)"),
-                                    color: .purple,
-                                    systemImage: "folder.badge.gearshape"
-                                )
-                            }
-                            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
-                            .help(l10n.t(
-                                "Task worktree: \(HUDVisuals.abbreviateHome(wtPath)) (Click to reveal in Finder)",
-                                "任务工作树：\(HUDVisuals.abbreviateHome(wtPath))（点击在访达中显示）"
-                            ))
-                        }
                     }
                     if task.committedOnBranchCount > 0 {
                         switch task.isTaskBranchClean {
@@ -441,24 +437,25 @@ struct FlowTabView: View {
 
     @ViewBuilder
     private func workflowSourcePill(task: TaskSnapshot, l10n: L10n) -> some View {
-        let label = task.workflowDefinition.id ?? l10n.t("default", "默认流程")
-        let pill = StatusPill(
-            text: label,
-            color: task.workflowDefinition.id != nil ? .purple : .secondary,
-            systemImage: "point.3.connected.trianglepath.dotted"
-        )
-        if task.workflowDefinition.isParsedFromFile {
-            let fullPath = (task.projectPath as NSString).appendingPathComponent(task.workflowDefinition.sourcePath)
-            Button {
-                store.openInEditor(path: fullPath)
-            } label: {
+        if let workflowId = task.workflowDefinition.id {
+            let pill = StatusPill(
+                text: workflowId,
+                color: .purple,
+                systemImage: "point.3.connected.trianglepath.dotted"
+            )
+            if task.workflowDefinition.isParsedFromFile {
+                let fullPath = (task.projectPath as NSString).appendingPathComponent(task.workflowDefinition.sourcePath)
+                Button {
+                    store.openInEditor(path: fullPath)
+                } label: {
+                    pill
+                }
+                .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                .help(l10n.t("Open \(task.workflowDefinition.sourcePath)", "打开 \(task.workflowDefinition.sourcePath)"))
+            } else {
                 pill
+                    .help(l10n.t("Built-in Trellis workflow fallback", "内置默认 Trellis 工作流"))
             }
-            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
-            .help(l10n.t("Open \(task.workflowDefinition.sourcePath)", "打开 \(task.workflowDefinition.sourcePath)"))
-        } else {
-            pill
-                .help(l10n.t("Built-in Trellis workflow fallback", "内置默认 Trellis 工作流"))
         }
     }
 
@@ -499,18 +496,11 @@ struct FlowTabView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(
-                    showAllWorkflowSteps
-                        ? l10n.t("All Workflow Steps", "完整工作流步骤")
-                        : l10n.t(
-                            "Phase \(inspectedPhase.number) · \(l10n.phaseDefinitionLabel(inspectedPhase))",
-                            "阶段 \(inspectedPhase.number) · \(l10n.phaseDefinitionLabel(inspectedPhase))"
-                        )
-                )
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-
-                if isInspectingNonCurrent {
+                if showAllWorkflowSteps {
+                    Text(l10n.t("All Workflow Steps", "完整工作流步骤"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                } else if isInspectingNonCurrent {
                     Button {
                         inspectedPhaseId = nil
                     } label: {
@@ -581,7 +571,9 @@ struct FlowTabView: View {
             iconColor = .secondary.opacity(0.65)
         }
 
-        let tooltipText = step.detail.map { "\(step.id) \(step.title) — \($0)" } ?? "\(step.id) \(step.title)"
+        let reqSuffix = l10n.stepRequirementLabel(step.requirement).map { " (\($0))" } ?? ""
+        let detailSuffix = step.detail.flatMap { $0.isEmpty ? nil : " — \($0)" } ?? ""
+        let tooltipText = "\(step.id) \(step.title)\(reqSuffix)\(detailSuffix)"
 
         return HStack(alignment: .center, spacing: 6) {
             Image(systemName: iconName)
@@ -603,65 +595,47 @@ struct FlowTabView: View {
                 )
                 .lineLimit(1)
 
-            if let detail = step.detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-
             Spacer(minLength: 4)
-
-            if let reqText = l10n.stepRequirementLabel(step.requirement) {
-                Text(reqText)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(
-                        step.requirement == .required && state != .done
-                            ? Color.accentColor.opacity(0.9)
-                            : Color.secondary.opacity(0.8)
-                    )
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        (step.requirement == .required && state != .done ? Color.accentColor : Color.primary)
-                            .opacity(0.08),
-                        in: Capsule()
-                    )
-            }
         }
         .padding(.vertical, 1)
         .help(tooltipText)
     }
 
-    private func artifactChip(_ name: String, ready: Bool) -> some View {
-        StatusPill(
+    @ViewBuilder
+    private func artifactChip(_ name: String, ready: Bool, docPath: String? = nil) -> some View {
+        let pill = StatusPill(
             text: name,
             color: ready ? .green : .secondary,
             systemImage: ready ? "checkmark.circle.fill" : "circle.dashed"
         )
+        if ready, let docPath {
+            Button {
+                store.openTaskDocInDocsTab(docPath)
+            } label: {
+                pill
+            }
+            .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+        } else {
+            pill
+        }
     }
 
-    // MARK: - Real Markdown Checklist Progress (or Honest Artifact Readiness)
+    // MARK: - Real Markdown Checklist Progress & Subtasks
 
-    private func checklistOrArtifactCard(task: TaskSnapshot, l10n: L10n) -> some View {
+    private func checklistAndSubtasksCard(task: TaskSnapshot, l10n: L10n) -> some View {
         let total = task.totalChecklistCount
         let done = task.completedChecklistCount
 
         return WorkbenchCard(
             title: total > 0
-                ? l10n.t("Checklist Progress", "清单完成进度")
-                : l10n.t("Task Artifacts & Subtasks", "任务文档与子任务"),
-            systemImage: total > 0 ? "checklist" : "doc.text"
+                ? l10n.t("Checklist", "任务清单")
+                : l10n.t("Subtasks", "子任务"),
+            systemImage: total > 0 ? "checklist" : "list.bullet.indent"
         ) {
             if total > 0 {
-                Text(l10n.t("\(done) / \(total) completed", "已完成 \(done) / \(total)"))
+                Text("\(done)/\(total)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(done == total ? Color.green : Color.primary)
-            } else {
-                Text(l10n.t("No markdown checkboxes yet", "暂无 Markdown 复选框"))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
             }
         } content: {
             if total > 0 {
@@ -686,23 +660,21 @@ struct FlowTabView: View {
                         DisclosureGroup(isExpanded: isExpanded) {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(items) { item in
+                                    let locationTip = item.section.flatMap { raw -> String? in
+                                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        return trimmed.isEmpty ? nil : "\(trimmed) · L\(item.lineNumber)"
+                                    }
                                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                                         Image(systemName: item.isCompleted ? "checkmark.square.fill" : "square")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(item.isCompleted ? Color.green : Color.secondary)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            InlineMarkdownText(item.text)
-                                                .font(.system(size: 11.5))
-                                                .strikethrough(item.isCompleted, color: .secondary.opacity(0.6))
-                                                .foregroundStyle(item.isCompleted ? .secondary : .primary)
-                                            if let sec = item.section, !sec.isEmpty {
-                                                Text("\(sec) · L\(item.lineNumber)")
-                                                    .font(.system(size: 9.5, design: .monospaced))
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
+                                        InlineMarkdownText(item.text)
+                                            .font(.system(size: 11.5))
+                                            .strikethrough(item.isCompleted, color: .secondary.opacity(0.6))
+                                            .foregroundStyle(item.isCompleted ? .secondary : .primary)
                                     }
                                     .padding(.vertical, 1)
+                                    .help(locationTip ?? "L\(item.lineNumber)")
                                 }
                             }
                             .padding(.top, 4)
@@ -721,46 +693,21 @@ struct FlowTabView: View {
                         }
                     }
                 }
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !task.artifacts.documentPaths.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(task.artifacts.documentPaths.prefix(5), id: \.self) { docPath in
-                                Button {
-                                    store.loadDocument(docPath)
-                                    store.docsSubMode = .taskDocs
-                                    store.selectedTab = .docsSpecs
-                                } label: {
-                                    StatusPill(text: docPath, color: .accentColor, systemImage: "doc.plaintext")
-                                }
-                                .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
-                            }
-                            if task.artifacts.documentPaths.count > 5 {
-                                Text("+\(task.artifacts.documentPaths.count - 5)")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } else {
-                        Text(l10n.t(
-                            "Add `- [ ]` acceptance criteria in prd.md or implement.md to track checklist progress here.",
-                            "在 prd.md 或 implement.md 中添加 `- [ ]` 验收项即可在此追踪真实进度。"
-                        ))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                    }
+            }
 
-                    if !task.record.subtasks.isEmpty {
-                        Divider().opacity(0.45)
-                        ForEach(Array(task.record.subtasks.enumerated()), id: \.offset) { _, sub in
-                            HStack(spacing: 6) {
-                                Image(systemName: sub.isCompleted ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(sub.isCompleted ? .green : .secondary)
-                                Text(sub.name)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(sub.isCompleted ? .secondary : .primary)
-                            }
+            if !task.record.subtasks.isEmpty {
+                if total > 0 {
+                    Divider().opacity(0.45)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(task.record.subtasks.enumerated()), id: \.offset) { _, sub in
+                        HStack(spacing: 6) {
+                            Image(systemName: sub.isCompleted ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(sub.isCompleted ? .green : .secondary)
+                            Text(sub.name)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(sub.isCompleted ? .secondary : .primary)
                         }
                     }
                 }
@@ -770,93 +717,105 @@ struct FlowTabView: View {
 
     // MARK: - Git Changes & Specs Card (Precomputed O(1) Lookup)
 
-    private func gitAndSpecCard(l10n: L10n) -> some View {
-        let git = store.gitStatus
-        let specsByModifiedFile: [String: [SpecDocument]] = {
-            var map: [String: [SpecDocument]] = [:]
-            for spec in store.specs {
-                for path in spec.matchedModifiedFiles {
-                    map[path, default: []].append(spec)
+    @ViewBuilder
+    private func gitHeaderTrailing(git: GitStatusSnapshot?, l10n: L10n) -> some View {
+        HStack(spacing: 6) {
+            if let git {
+                if let branch = git.branch {
+                    StatusPill(
+                        text: git.isDetachedHead ? "HEAD \(branch)" : branch,
+                        color: .primary,
+                        systemImage: "arrow.triangle.branch"
+                    )
                 }
-            }
-            return map
-        }()
-
-        return WorkbenchCard(
-            title: l10n.t("Git Changes & Specs", "Git 改动与关联规范"),
-            systemImage: "arrow.triangle.branch"
-        ) {
-            HStack(spacing: 6) {
-                if let git {
-                    if let branch = git.branch {
+                let isExternalCheckout = store.selectedProject.map {
+                    git.projectPath != $0.path
+                } ?? false
+                if git.isWorktree || isExternalCheckout {
+                    let wtPath = git.worktreePath ?? git.projectPath
+                    let wtName = URL(fileURLWithPath: wtPath).lastPathComponent
+                    Button {
+                        store.revealInFinder(path: wtPath)
+                    } label: {
                         StatusPill(
-                            text: git.isDetachedHead ? "HEAD \(branch)" : branch,
-                            color: .primary,
-                            systemImage: "arrow.triangle.branch"
+                            text: l10n.t("WT · \(wtName)", "工作树 · \(wtName)"),
+                            color: .purple,
+                            systemImage: "folder"
                         )
                     }
-                    let isExternalCheckout = store.selectedProject.map {
-                        git.projectPath != $0.path
-                    } ?? false
-                    if git.isWorktree || isExternalCheckout {
-                        let wtPath = git.worktreePath ?? git.projectPath
-                        let wtName = URL(fileURLWithPath: wtPath).lastPathComponent
-                        Button {
-                            store.revealInFinder(path: wtPath)
-                        } label: {
-                            StatusPill(
-                                text: l10n.t("WT · \(wtName)", "工作树 · \(wtName)"),
-                                color: .purple,
-                                systemImage: "folder"
-                            )
-                        }
-                        .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
-                        .help(l10n.t(
-                            "Inspecting worktree: \(HUDVisuals.abbreviateHome(wtPath)) (Click to reveal in Finder)",
-                            "正在查看工作树：\(HUDVisuals.abbreviateHome(wtPath))（点击在访达中显示）"
-                        ))
-                    }
-                    if git.ahead > 0 || git.behind > 0 {
-                        StatusPill(text: "↑\(git.ahead) ↓\(git.behind)", color: .secondary)
-                    }
-                    StatusPill(
-                        text: git.isClean
-                            ? l10n.t("Clean", "干净")
-                            : l10n.t("\(git.changes.count) dirty", "\(git.changes.count) 处改动"),
-                        color: git.isClean ? .green : .orange
-                    )
-                } else {
-                    Text(l10n.t("No git status", "无 Git 状态"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
-        } content: {
-            if let missingWT = store.selectedTask?.resolvedWorktreePath,
-               store.selectedTask?.worktreeExists == false {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.orange)
-                    Text(l10n.t(
-                        "Task worktree not found (\(HUDVisuals.abbreviateHome(missingWT))); showing main repository status.",
-                        "任务工作树目录不存在（\(HUDVisuals.abbreviateHome(missingWT))），当前回退显示主仓库状态。"
+                    .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
+                    .help(l10n.t(
+                        "Inspecting worktree: \(HUDVisuals.abbreviateHome(wtPath)) (Click to reveal in Finder)",
+                        "正在查看工作树：\(HUDVisuals.abbreviateHome(wtPath))（点击在访达中显示）"
                     ))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.primary.opacity(0.88))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                if git.ahead > 0 || git.behind > 0 {
+                    StatusPill(text: "↑\(git.ahead) ↓\(git.behind)", color: .secondary)
+                }
+                StatusPill(
+                    text: git.isClean
+                        ? l10n.t("Clean", "干净")
+                        : l10n.t("\(git.changes.count) dirty", "\(git.changes.count) 处改动"),
+                    color: git.isClean ? .green : .orange
+                )
+            } else {
+                Text(l10n.t("No Git repo", "非 Git 仓库"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
             }
+        }
+    }
 
-            if let git {
-                if git.changes.isEmpty {
-                    Text(l10n.t("Working tree is clean. All changes committed.", "工作区干净，所有改动均已提交。"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                } else {
+    @ViewBuilder
+    private func gitAndSpecCard(l10n: L10n) -> some View {
+        let git = store.gitStatus
+        let hasMissingWorktreeWarning = store.selectedTask?.resolvedWorktreePath != nil
+            && store.selectedTask?.worktreeExists == false
+        let hasChanges = git?.changes.isEmpty == false
+
+        if !hasMissingWorktreeWarning && !hasChanges {
+            WorkbenchCard(
+                title: l10n.t("Git Changes & Specs", "Git 改动与关联规范"),
+                systemImage: "arrow.triangle.branch",
+                headerTrailing: { gitHeaderTrailing(git: git, l10n: l10n) }
+            )
+        } else {
+            let specsByModifiedFile: [String: [SpecDocument]] = {
+                var map: [String: [SpecDocument]] = [:]
+                for spec in store.specs {
+                    for path in spec.matchedModifiedFiles {
+                        map[path, default: []].append(spec)
+                    }
+                }
+                return map
+            }()
+
+            WorkbenchCard(
+                title: l10n.t("Git Changes & Specs", "Git 改动与关联规范"),
+                systemImage: "arrow.triangle.branch"
+            ) {
+                gitHeaderTrailing(git: git, l10n: l10n)
+            } content: {
+                if let missingWT = store.selectedTask?.resolvedWorktreePath,
+                   store.selectedTask?.worktreeExists == false {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                        Text(l10n.t(
+                            "Task worktree not found (\(HUDVisuals.abbreviateHome(missingWT))); showing main repository status.",
+                            "任务工作树目录不存在（\(HUDVisuals.abbreviateHome(missingWT))），当前回退显示主仓库状态。"
+                        ))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.primary.opacity(0.88))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let git, !git.changes.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(git.changes.prefix(12)) { change in
                             let matchedSpecs = specsByModifiedFile[change.path] ?? []
@@ -905,38 +864,35 @@ struct FlowTabView: View {
                         }
                     }
                 }
-            } else {
-                Text(l10n.t(
-                    "Select a Git repository to inspect branch changes and related specs.",
-                    "选择 Git 仓库以查看分支改动与关联规范。"
-                ))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
             }
         }
     }
 
     // MARK: - Chronological Tool / Activity Trace
 
+    @ViewBuilder
     private func activityTraceCard(l10n: L10n) -> some View {
         let entries = Array(store.currentTaskActivities.prefix(12))
 
-        return WorkbenchCard(
-            title: l10n.t("Recent Activity Trace", "最近工具与活动轨迹"),
-            systemImage: "list.bullet.rectangle"
-        ) {
-            Text(l10n.t("\(store.currentTaskActivities.count) events", "\(store.currentTaskActivities.count) 条事件"))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-        } content: {
-            if entries.isEmpty {
-                Text(l10n.t(
-                    "No live tool events yet. Hook events from Claude Code, Codex, Cursor, Pi, OpenCode, or DSH appear here in real time.",
-                    "暂无实时工具事件。来自 Claude Code、Codex、Cursor、Pi、OpenCode 或 DSH 的 Hook 事件将实时显示在此。"
-                ))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            } else {
+        if entries.isEmpty {
+            WorkbenchCard(
+                title: l10n.t("Recent Activity", "最近活动"),
+                systemImage: "list.bullet.rectangle",
+                headerTrailing: {
+                    Text("0")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            )
+        } else {
+            WorkbenchCard(
+                title: l10n.t("Recent Activity", "最近活动"),
+                systemImage: "list.bullet.rectangle"
+            ) {
+                Text("\(store.currentTaskActivities.count)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            } content: {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(entries) { entry in
                         HStack(alignment: .center, spacing: 7) {

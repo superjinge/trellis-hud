@@ -26,8 +26,10 @@ struct LiveChannelTabView: View {
             !$0.status.isAttentionRequired && $0.status != .working
         }
 
+        let groupCount = (!attention.isEmpty ? 1 : 0) + (!working.isEmpty ? 1 : 0) + (!idleOrDone.isEmpty ? 1 : 0)
+
         return WorkbenchCard(
-            title: l10n.t("Multi-Agent Attention Inbox", "多 Agent 关注收件箱"),
+            title: l10n.t("Agent Sessions", "活跃 Agent"),
             systemImage: "bell.badge.waveform"
         ) {
             HStack(spacing: 6) {
@@ -45,20 +47,18 @@ struct LiveChannelTabView: View {
                         systemImage: "bolt.fill"
                     )
                 }
-                Text(l10n.t("\(store.activeSessions.count) total", "共 \(store.activeSessions.count) 个"))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                if store.activeSessions.count > 0 && (!idleOrDone.isEmpty || (attention.isEmpty && working.isEmpty)) {
+                    Text("\(store.activeSessions.count)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
         } content: {
             if store.activeSessions.isEmpty {
                 VStack(spacing: 8) {
                     EmptyStatePlaceholder(
                         systemImage: "waveform.path.ecg",
-                        title: l10n.t("No Active Agent Sessions", "暂无活跃 Agent 会话"),
-                        subtitle: l10n.t(
-                            "Install agent hooks in Settings to monitor Claude Code, Codex, Cursor, Pi, OpenCode, DeepSeek Harness, and Antigravity live.",
-                            "在设置中一键安装 Agent Hook，即可实时监控 Claude Code、Codex、Cursor、Pi、OpenCode、DeepSeek Harness 与 Antigravity。"
-                        )
+                        title: l10n.t("No Active Sessions", "暂无活跃会话")
                     )
                     Button(l10n.t("Configure Agent Hooks…", "配置 Agent Hook…")) {
                         store.isSettingsOpen = true
@@ -71,21 +71,25 @@ struct LiveChannelTabView: View {
                     if !attention.isEmpty {
                         sessionGroupHeader(l10n.t("Waiting on You & Failed", "等待你的操作 / 失败"), count: attention.count, color: .orange)
                         ForEach(attention) { session in
-                            sessionRow(session, highlightAttention: true, l10n: l10n)
+                            sessionRow(session, highlightAttention: true, showStatusPill: true, l10n: l10n)
                         }
                     }
 
                     if !working.isEmpty {
-                        sessionGroupHeader(l10n.t("Working", "运行中"), count: working.count, color: .blue)
+                        if groupCount > 1 {
+                            sessionGroupHeader(l10n.t("Working", "运行中"), count: working.count, color: .blue)
+                        }
                         ForEach(working) { session in
-                            sessionRow(session, highlightAttention: false, l10n: l10n)
+                            sessionRow(session, highlightAttention: false, showStatusPill: false, l10n: l10n)
                         }
                     }
 
                     if !idleOrDone.isEmpty {
-                        sessionGroupHeader(l10n.t("Idle & Recent", "空闲与近期"), count: idleOrDone.count, color: .secondary)
+                        if groupCount > 1 {
+                            sessionGroupHeader(l10n.t("Idle & Recent", "空闲与近期"), count: idleOrDone.count, color: .secondary)
+                        }
                         ForEach(idleOrDone) { session in
-                            sessionRow(session, highlightAttention: false, l10n: l10n)
+                            sessionRow(session, highlightAttention: false, showStatusPill: true, l10n: l10n)
                         }
                     }
                 }
@@ -105,7 +109,7 @@ struct LiveChannelTabView: View {
         }
     }
 
-    private func sessionRow(_ session: AgentSessionState, highlightAttention: Bool, l10n: L10n) -> some View {
+    private func sessionRow(_ session: AgentSessionState, highlightAttention: Bool, showStatusPill: Bool, l10n: L10n) -> some View {
         let statusColor = HUDVisuals.color(for: session.status)
         let projectName = URL(fileURLWithPath: session.projectPath).lastPathComponent
         let detail = session.activity?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
@@ -124,7 +128,9 @@ struct LiveChannelTabView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
 
-                    StatusPill(text: l10n.statusLabel(session.status), color: statusColor)
+                    if showStatusPill {
+                        StatusPill(text: l10n.statusLabel(session.status), color: statusColor)
+                    }
 
                     Text(projectName)
                         .font(.system(size: 10.5, design: .monospaced))
@@ -192,7 +198,7 @@ struct LiveChannelTabView: View {
 
     private func channelMonitorSection(l10n: L10n) -> some View {
         WorkbenchCard(
-            title: l10n.t("Trellis Channel Monitor", "Trellis Channel 实时监控"),
+            title: l10n.t("Channels", "协作频道"),
             systemImage: "bubble.left.and.bubble.right"
         ) {
             HStack(spacing: 8) {
@@ -216,11 +222,7 @@ struct LiveChannelTabView: View {
             } else {
                 EmptyStatePlaceholder(
                     systemImage: "antenna.radiowaves.left.and.right.slash",
-                    title: l10n.t("No Active Trellis Channels", "暂无活跃 Trellis 频道"),
-                    subtitle: l10n.t(
-                        "Multi-agent channel traffic from ~/.trellis/channels/**/events.jsonl will stream here automatically.",
-                        "来自 ~/.trellis/channels/**/events.jsonl 的多 Agent 协作频道消息将自动实时展示在此。"
-                    )
+                    title: l10n.t("No Active Channels", "暂无活跃频道")
                 )
             }
         }
@@ -273,43 +275,26 @@ struct LiveChannelTabView: View {
             }
 
             if !channel.workers.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(l10n.t(
-                        "Workers (\(channel.activeWorkers.count) active / \(channel.workers.count) total)",
-                        "Workers（活跃 \(channel.activeWorkers.count) / 共 \(channel.workers.count)）"
-                    ))
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 7) {
-                            ForEach(channel.workers) { worker in
-                                workerChip(worker, l10n: l10n)
-                            }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(channel.workers) { worker in
+                            workerChip(worker, l10n: l10n)
                         }
                     }
                 }
             }
 
             if !channel.threads.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(l10n.t("Threads (\(channel.threads.count))", "话题 (\(channel.threads.count))"))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            threadPill(id: nil, title: l10n.t("All", "全部"), count: channel.recentMessages.count, status: nil)
-                            ForEach(channel.threads) { thread in
-                                threadPill(
-                                    id: thread.thread,
-                                    title: thread.title ?? thread.thread,
-                                    count: thread.comments,
-                                    status: thread.status
-                                )
-                            }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        threadPill(id: nil, title: l10n.t("All", "全部"), count: channel.recentMessages.count, status: nil)
+                        ForEach(channel.threads) { thread in
+                            threadPill(
+                                id: thread.thread,
+                                title: thread.title ?? thread.thread,
+                                count: thread.comments,
+                                status: thread.status
+                            )
                         }
                     }
                 }
@@ -320,22 +305,15 @@ struct LiveChannelTabView: View {
                 return msg.thread == filter
             }
 
-            VStack(alignment: .leading, spacing: 5) {
-                Text(l10n.t("Messages (\(visibleMessages.count))", "消息 (\(visibleMessages.count))"))
-                    .font(.system(size: 10.5, weight: .semibold))
+            if visibleMessages.isEmpty {
+                Text(l10n.t("No messages", "暂无消息"))
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-
-                if visibleMessages.isEmpty {
-                    Text(l10n.t("No messages in this channel yet.", "该频道暂无消息。"))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 6)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(visibleMessages.suffix(30).reversed()) { msg in
-                            channelMessageRow(msg)
-                        }
+                    .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(visibleMessages.suffix(30).reversed()) { msg in
+                        channelMessageRow(msg)
                     }
                 }
             }
@@ -365,9 +343,10 @@ struct LiveChannelTabView: View {
             }
 
             HStack(spacing: 4) {
-                StatusPill(text: worker.lifecycle.rawValue, color: lifeColor)
-                if !worker.isTerminal {
+                if worker.lifecycle == .running {
                     StatusPill(text: activityLabel, color: activityColor)
+                } else {
+                    StatusPill(text: worker.lifecycle.rawValue, color: lifeColor)
                 }
                 if let agent = worker.agent, !agent.isEmpty {
                     Text(agent)

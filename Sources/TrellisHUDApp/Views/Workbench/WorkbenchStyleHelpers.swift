@@ -299,7 +299,9 @@ struct WorkbenchCard<Trailing: View, Content: View>: View {
                     trailing()
                 }
             }
-            content()
+            if Content.self != EmptyView.self {
+                content()
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -311,6 +313,19 @@ struct WorkbenchCard<Trailing: View, Content: View>: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.75)
         )
+    }
+}
+
+extension WorkbenchCard where Content == EmptyView {
+    init(
+        title: String,
+        systemImage: String? = nil,
+        @ViewBuilder headerTrailing: @escaping () -> Trailing
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.trailing = headerTrailing
+        self.content = { EmptyView() }
     }
 }
 
@@ -352,7 +367,7 @@ struct StatusPill: View {
 struct EmptyStatePlaceholder: View {
     let systemImage: String
     let title: String
-    let subtitle: String
+    var subtitle: String? = nil
 
     var body: some View {
         VStack(spacing: 6) {
@@ -362,11 +377,13 @@ struct EmptyStatePlaceholder: View {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.primary.opacity(0.88))
-            Text(subtitle)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 340)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 340)
+            }
         }
         .padding(.vertical, 24)
         .frame(maxWidth: .infinity)

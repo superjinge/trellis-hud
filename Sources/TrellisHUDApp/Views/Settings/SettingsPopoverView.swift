@@ -35,7 +35,7 @@ public struct SettingsPopoverView: View {
 
     private func header(l10n: L10n) -> some View {
         HStack {
-            Label(l10n.t("Trellis HUD Settings", "Trellis HUD 设置"), systemImage: "slider.horizontal.3")
+            Label(l10n.t("Settings", "设置"), systemImage: "slider.horizontal.3")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
             Button {
@@ -88,22 +88,10 @@ public struct SettingsPopoverView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
-            notchWingControl(l10n: l10n)
-
-            HStack {
-                Text(l10n.t("Edge Anchor", "吸边位置"))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(store.presentationMode == .edgePill ? .primary : .secondary)
-                Spacer()
-                Picker("", selection: anchorBinding) {
-                    Text(l10n.edgeAnchorLabel(.left)).tag(EdgeAnchor.left)
-                    Text(l10n.edgeAnchorLabel(.right)).tag(EdgeAnchor.right)
-                    Text(l10n.edgeAnchorLabel(.bottomLeft)).tag(EdgeAnchor.bottomLeft)
-                    Text(l10n.edgeAnchorLabel(.bottomRight)).tag(EdgeAnchor.bottomRight)
-                }
-                .labelsHidden()
-                .frame(width: 145)
-                .disabled(store.presentationMode != .edgePill)
+            if store.presentationMode == .notch {
+                notchWingControl(l10n: l10n)
+            } else {
+                edgeAnchorControl(anchorBinding: anchorBinding, l10n: l10n)
             }
 
             HStack {
@@ -167,12 +155,28 @@ public struct SettingsPopoverView: View {
         }
     }
 
+    private func edgeAnchorControl(anchorBinding: Binding<EdgeAnchor>, l10n: L10n) -> some View {
+        HStack {
+            Text(l10n.t("Edge Anchor", "吸边位置"))
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+            Spacer()
+            Picker("", selection: anchorBinding) {
+                Text(l10n.edgeAnchorLabel(.left)).tag(EdgeAnchor.left)
+                Text(l10n.edgeAnchorLabel(.right)).tag(EdgeAnchor.right)
+                Text(l10n.edgeAnchorLabel(.bottomLeft)).tag(EdgeAnchor.bottomLeft)
+                Text(l10n.edgeAnchorLabel(.bottomRight)).tag(EdgeAnchor.bottomRight)
+            }
+            .labelsHidden()
+            .frame(width: 145)
+        }
+    }
+
     private func notchWingControl(l10n: L10n) -> some View {
         let widthBinding = Binding<Double>(
             get: { store.notchEarWidth },
             set: { store.setNotchEarWidth($0) }
         )
-        let enabled = store.presentationMode == .notch
         let points = Int(store.notchEarWidth.rounded())
         let isDefault = abs(store.notchEarWidth - Double(ScreenGeometry.defaultNotchEarWidth)) < 0.5
 
@@ -180,9 +184,9 @@ public struct SettingsPopoverView: View {
             HStack(spacing: 8) {
                 Text(l10n.t("Notch Wings", "刘海两侧"))
                     .font(.system(size: 11.5))
-                    .foregroundStyle(enabled ? .primary : .secondary)
+                    .foregroundStyle(.primary)
                 Spacer()
-                Text(l10n.t("\(points) pt each", "两侧各 \(points) pt"))
+                Text("\(points) pt")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Button(l10n.t("Default", "默认")) {
@@ -190,7 +194,7 @@ public struct SettingsPopoverView: View {
                 }
                 .buttonStyle(.borderless)
                 .font(.system(size: 10.5))
-                .disabled(!enabled || isDefault)
+                .disabled(isDefault)
             }
             Slider(
                 value: widthBinding,
@@ -198,14 +202,10 @@ public struct SettingsPopoverView: View {
                 step: 2
             )
             .controlSize(.small)
-            .disabled(!enabled)
-            Text(l10n.t(
-                "Applies when the notch is collapsed. Only the wings change; the camera cutout stays put.",
-                "收起后生效。只改摄像头左右两侧，中间仍贴住系统刘海。"
+            .help(l10n.t(
+                "Width of each wing beside the camera cutout when collapsed",
+                "收起状态下摄像头两侧翼的宽度"
             ))
-            .font(.system(size: 10))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -214,7 +214,10 @@ public struct SettingsPopoverView: View {
     private func watchedProjectsSection(l10n: L10n) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                sectionTitle(l10n.t("Watched Projects", "监听项目目录"))
+                sectionTitle(
+                    l10n.t("Watched Projects", "监听项目目录"),
+                    count: store.projects.isEmpty ? nil : store.projects.count
+                )
                 Spacer()
                 Button {
                     store.rediscoverProjects()
@@ -235,13 +238,10 @@ public struct SettingsPopoverView: View {
             }
 
             if store.watchedRoots.isEmpty {
-                Text(l10n.t(
-                    "No root folders configured. Add a workspace folder to discover .trellis projects.",
-                    "尚未配置监听根目录。请添加工作区文件夹以自动发现 .trellis 项目。"
-                ))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .padding(.vertical, 4)
+                Text(l10n.t("No folders", "暂无目录"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(store.watchedRoots, id: \.self) { root in
@@ -276,15 +276,6 @@ public struct SettingsPopoverView: View {
                     }
                 }
             }
-
-            if !store.projects.isEmpty {
-                Text(l10n.t(
-                    "\(store.projects.count) Trellis \(store.projects.count == 1 ? "project" : "projects") discovered",
-                    "已发现 \(store.projects.count) 个 Trellis 项目"
-                ))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -317,6 +308,22 @@ public struct SettingsPopoverView: View {
 
     private func hookRow(_ status: AgentHookStatusInfo, l10n: L10n) -> some View {
         let isUpdating = store.updatingHookAgent == status.agent
+        let tooltip = [status.detail, HUDVisuals.abbreviateHome(status.configPath)]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            }
+            .joined(separator: " · ")
+        let hookBinding = Binding<Bool>(
+            get: { status.installed },
+            set: { newValue in
+                if newValue != status.installed {
+                    store.setHookEnabled(newValue, for: status.agent)
+                }
+            }
+        )
 
         return HStack(spacing: 8) {
             Image(systemName: HUDVisuals.icon(for: status.agent))
@@ -324,45 +331,25 @@ public struct SettingsPopoverView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 16)
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 5) {
-                    Text(status.agent.displayName)
-                        .font(.system(size: 11.5, weight: .medium))
-                    StatusPill(
-                        text: status.installed
-                            ? l10n.t("Installed", "已安装")
-                            : (status.isSupported ? l10n.t("Not Installed", "未安装") : l10n.t("Auto", "自动")),
-                        color: status.installed ? .green : (status.isSupported ? .secondary : .blue)
-                    )
-                }
-
-                Text(status.detail ?? HUDVisuals.abbreviateHome(status.configPath))
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+            Text(status.agent.displayName)
+                .font(.system(size: 11.5, weight: .medium))
 
             Spacer(minLength: 4)
 
-            if status.isSupported {
-                Button {
-                    store.setHookEnabled(!status.installed, for: status.agent)
-                } label: {
-                    if isUpdating {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 48)
-                    } else {
-                        Text(status.installed ? l10n.t("Remove", "移除") : l10n.t("Install", "安装"))
-                            .font(.system(size: 10.5, weight: .medium))
-                            .frame(minWidth: 48)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .tint(status.installed ? .red : .accentColor)
-                .disabled(store.updatingHookAgent != nil)
+            if isUpdating {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 30, height: 18)
+            } else if status.isSupported {
+                Toggle("", isOn: hookBinding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(store.updatingHookAgent != nil)
+            } else {
+                Text(l10n.t("Auto", "自动"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 8)
@@ -372,6 +359,7 @@ public struct SettingsPopoverView: View {
             RoundedRectangle(cornerRadius: 7)
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
         )
+        .help(tooltip)
     }
 
     // MARK: - Keyboard Shortcuts
@@ -401,10 +389,17 @@ public struct SettingsPopoverView: View {
         }
     }
 
-    private func sectionTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .textCase(.uppercase)
+    private func sectionTitle(_ title: String, count: Int? = nil) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            if let count {
+                Text("· \(count)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary.opacity(0.8))
+            }
+        }
     }
 }

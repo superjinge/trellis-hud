@@ -20,7 +20,8 @@ struct ProjectUpgradePopoverView: View {
                 )
                 .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                if let cliVer = store.installedCLIVersion {
+                if let cliVer = store.installedCLIVersion,
+                   store.upgradePopoverMode == .batch || !store.selectedProjectNeedsUpdate {
                     StatusPill(text: "CLI \(cliVer)", color: .green)
                 }
                 Button {
@@ -52,7 +53,7 @@ struct ProjectUpgradePopoverView: View {
 
             switch store.upgradePopoverMode {
             case .current:
-                singleProjectContent(l10n: l10n)
+                singleProjectContent(showProjectName: !showModeSwitcher, l10n: l10n)
             case .batch:
                 batchProjectsContent(l10n: l10n)
             }
@@ -63,7 +64,7 @@ struct ProjectUpgradePopoverView: View {
     }
 
     @ViewBuilder
-    private func singleProjectContent(l10n: L10n) -> some View {
+    private func singleProjectContent(showProjectName: Bool, l10n: L10n) -> some View {
         let projectName = store.selectedProject?.name ?? "-"
         let projectVersion = store.selectedProject?.trellisVersion ?? "unknown"
         let cliVersion = store.installedCLIVersion ?? "unknown"
@@ -71,9 +72,11 @@ struct ProjectUpgradePopoverView: View {
         let createdNewPaths = store.upgradeCreatedNewPaths
 
         HStack(spacing: 6) {
-            Text(projectName)
-                .font(.system(size: 11.5, weight: .semibold))
-                .lineLimit(1)
+            if showProjectName {
+                Text(projectName)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+            }
             StatusPill(
                 text: projectVersion,
                 color: store.selectedProjectNeedsUpdate ? .orange : .green
@@ -101,14 +104,6 @@ struct ProjectUpgradePopoverView: View {
             }
         }
 
-        Text(l10n.t(
-            "Preview Diff inspects unified diffs without touching disk. Update + .new updates unmodified templates, writes `.new` copies beside your modified files, and copies an AI merge prompt.",
-            "「预览差异」只读展示所有冲突文件的 unified diff；「升级并生成 .new」在保留本地修改的同时写入 `.new` 副本并自动复制 AI 合并提示词；「跳过冲突升级」仅更新未改文件。"
-        ))
-        .font(.system(size: 10.5))
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-
         HStack(spacing: 6) {
             Button {
                 store.runUpdateDryRun()
@@ -119,6 +114,10 @@ struct ProjectUpgradePopoverView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(store.isRunningUpgradeAction || store.isRunningBatchUpgrade)
+            .help(l10n.t(
+                "Inspect unified diffs without modifying files on disk",
+                "只读查看所有冲突文件的 unified diff，不修改磁盘文件"
+            ))
 
             Button {
                 store.runCreateNewAndCopyMergePrompt()
@@ -135,6 +134,10 @@ struct ProjectUpgradePopoverView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .disabled(store.isRunningUpgradeAction || store.isRunningBatchUpgrade || !store.selectedProjectNeedsUpdate)
+            .help(l10n.t(
+                "Update unmodified templates, write .new copies beside modified files, and copy an AI merge prompt",
+                "更新未修改模板，在本地修改文件旁写入 .new 副本并自动复制 AI 合并提示词"
+            ))
 
             Button {
                 store.runSafeProjectUpdate()
@@ -145,6 +148,10 @@ struct ProjectUpgradePopoverView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(store.isRunningUpgradeAction || store.isRunningBatchUpgrade || !store.selectedProjectNeedsUpdate)
+            .help(l10n.t(
+                "Update unmodified templates only and skip locally modified files",
+                "仅更新未修改的模板文件，跳过所有本地冲突文件"
+            ))
 
             Spacer()
 
@@ -186,14 +193,6 @@ struct ProjectUpgradePopoverView: View {
             return rows
         }()
 
-        Text(l10n.t(
-            "One-click batch upgrade runs `trellis update --create-new --migrate` across all checked workspaces: untouched templates auto-update, modified files get `.new` copies, and a combined AI merge prompt (with absolute paths) is copied automatically.",
-            "点击「一键全部升级」将按序对所有勾选工作区执行 `trellis update --create-new --migrate`：无冲突项目直接升级完成，有本地修改的文件生成 `.new` 副本，并自动复制带绝对路径的跨项目 AI 合并提示词交给 AI 统一决策。"
-        ))
-        .font(.system(size: 10.5))
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-
         HStack(spacing: 6) {
             Button {
                 store.runBatchUpgrade(createNew: true)
@@ -215,6 +214,10 @@ struct ProjectUpgradePopoverView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
             .disabled(store.isRunningBatchUpgrade || store.isRunningUpgradeAction || selectedCount == 0)
+            .help(l10n.t(
+                "Run `trellis update --create-new --migrate` on checked workspaces and copy a combined AI merge prompt",
+                "按序对勾选工作区执行 `trellis update --create-new --migrate`，生成 .new 副本并自动复制跨项目 AI 合并提示词"
+            ))
 
             Button {
                 store.runBatchUpgrade(createNew: false)
@@ -225,6 +228,10 @@ struct ProjectUpgradePopoverView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(store.isRunningBatchUpgrade || store.isRunningUpgradeAction || selectedCount == 0)
+            .help(l10n.t(
+                "Update unmodified templates only across checked workspaces and skip conflicts",
+                "仅更新勾选工作区中未修改的模板文件，跳过所有冲突"
+            ))
 
             Spacer()
 
@@ -294,6 +301,7 @@ struct ProjectUpgradePopoverView: View {
             if let item = row.item {
                 batchStateIcon(item.state)
                     .frame(width: 16)
+                    .help(batchStateLabel(item.state, l10n: l10n))
             } else if isOutdated {
                 Button {
                     store.toggleBatchProjectSelection(row.projectPath)
@@ -329,12 +337,8 @@ struct ProjectUpgradePopoverView: View {
 
             if let item = row.item {
                 switch item.state {
-                case .pending:
-                    StatusPill(text: l10n.t("Pending", "等待中"), color: .secondary)
-                case .running:
-                    StatusPill(text: l10n.t("Updating", "升级中"), color: .blue)
-                case .succeededClean:
-                    StatusPill(text: l10n.t("Clean", "无冲突完成"), color: .green)
+                case .pending, .running, .succeededClean:
+                    EmptyView()
                 case .succeededWithNewFiles:
                     StatusPill(
                         text: l10n.t("\(item.conflictPaths.count) .new", "\(item.conflictPaths.count) 份 .new"),
@@ -372,6 +376,16 @@ struct ProjectUpgradePopoverView: View {
             isInspected ? Color.accentColor.opacity(0.10) : Color(nsColor: .windowBackgroundColor).opacity(0.65),
             in: RoundedRectangle(cornerRadius: 6)
         )
+    }
+
+    private func batchStateLabel(_ state: BatchProjectUpdateState, l10n: L10n) -> String {
+        switch state {
+        case .pending: return l10n.t("Pending", "等待中")
+        case .running: return l10n.t("Updating", "升级中")
+        case .succeededClean: return l10n.t("Clean", "无冲突完成")
+        case .succeededWithNewFiles: return l10n.t("Updated with .new files", "已升级并生成 .new 副本")
+        case .failed: return l10n.t("Failed", "失败")
+        }
     }
 
     @ViewBuilder

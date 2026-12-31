@@ -71,8 +71,8 @@ struct DocsSpecTabView: View {
                 let oversized = store.oversizedSpecCount
                 let softOversized = store.softOversizedSpecCount
                 HStack(spacing: 6) {
-                    StatusPill(text: l10n.t("\(filled) filled", "\(filled) 已填写"), color: .green)
                     if empty > 0 {
+                        StatusPill(text: l10n.t("\(filled) filled", "\(filled) 已填写"), color: .green)
                         StatusPill(text: l10n.t("\(empty) template", "\(empty) 空模板"), color: .orange)
                     }
                     if oversized > 0 {
@@ -139,11 +139,7 @@ struct DocsSpecTabView: View {
                 if orderedDocs.isEmpty {
                     EmptyStatePlaceholder(
                         systemImage: "doc.text",
-                        title: l10n.t("No Markdown Documents Yet", "暂无 Markdown 文档"),
-                        subtitle: l10n.t(
-                            "Documents in .trellis/tasks/\(task.dir)/ (prd.md, design.md, implement.md, research) will appear here.",
-                            ".trellis/tasks/\(task.dir)/ 下的 prd.md、design.md、implement.md、research 文档将显示在此。"
-                        )
+                        title: l10n.t("No Task Documents", "暂无任务文档")
                     )
                     .frame(maxHeight: .infinity)
                 } else {
@@ -181,14 +177,9 @@ struct DocsSpecTabView: View {
                     Divider().opacity(0.45)
 
                     if store.isLoadingDoc {
-                        VStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(l10n.t("Loading document…", "正在加载文档…"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         let baseFilePath: String? = store.selectedDocPath.map {
                             URL(fileURLWithPath: task.taskDirectoryPath).appendingPathComponent($0).path
@@ -216,11 +207,7 @@ struct DocsSpecTabView: View {
             } else {
                 EmptyStatePlaceholder(
                     systemImage: "doc.plaintext",
-                    title: l10n.t("No Active Task Selected", "未选择进行中任务"),
-                    subtitle: l10n.t(
-                        "Pick an active task in the top bar to read its PRD, Design, Implementation Plan, and Research notes.",
-                        "在顶栏选择一个进行中任务以阅读其 PRD、设计文档、实施计划和调研笔记。"
-                    )
+                    title: l10n.t("No Active Task", "无进行中任务")
                 )
                 .frame(maxHeight: .infinity)
             }
@@ -234,11 +221,7 @@ struct DocsSpecTabView: View {
             if store.specs.isEmpty {
                 EmptyStatePlaceholder(
                     systemImage: "books.vertical",
-                    title: l10n.t("No Project Specs Found", "未找到项目规范"),
-                    subtitle: l10n.t(
-                        "Add markdown guidelines under .trellis/spec/ to enable path-glob governance and live preview.",
-                        "在 .trellis/spec/ 下添加 Markdown 规范以启用路径匹配治理与实时预览。"
-                    )
+                    title: l10n.t("No Project Specs", "暂无项目规范")
                 )
                 .frame(maxHeight: .infinity)
             } else {
@@ -367,28 +350,29 @@ struct DocsSpecTabView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    StatusPill(
-                        text: spec.isEmptyTemplate
-                            ? l10n.t("Template", "空模板")
-                            : l10n.t("Filled", "已填写"),
-                        color: spec.isEmptyTemplate ? .orange : .green
-                    )
-                    StatusPill(text: "\(spec.lineCount)L", color: .secondary)
-                    StatusPill(
-                        text: spec.budgetStatus == .softOversized
-                            ? "\(spec.formattedCharCount) · \(spec.formattedSize)"
-                            : spec.formattedSize,
-                        color: specBudgetColor(spec.budgetStatus),
-                        systemImage: spec.budgetStatus == .oversized ? "exclamationmark.triangle.fill" : nil
-                    )
-                    .help(specBudgetTooltip(spec, l10n: l10n))
-
-                    if !spec.matchedModifiedFiles.isEmpty {
+                    if spec.isEmptyTemplate {
                         StatusPill(
-                            text: l10n.t("\(spec.matchedModifiedFiles.count) match", "命中 \(spec.matchedModifiedFiles.count)"),
-                            color: .green,
-                            systemImage: "checkmark.shield.fill"
+                            text: l10n.t("Template", "空模板"),
+                            color: .orange
                         )
+                    }
+                    if spec.budgetStatus == .ok {
+                        Text("\(spec.lineCount)L · \(spec.formattedSize)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .help(specBudgetTooltip(spec, l10n: l10n))
+                    } else {
+                        Text("\(spec.lineCount)L")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        StatusPill(
+                            text: spec.budgetStatus == .softOversized
+                                ? "\(spec.formattedCharCount) · \(spec.formattedSize)"
+                                : spec.formattedSize,
+                            color: specBudgetColor(spec.budgetStatus),
+                            systemImage: spec.budgetStatus == .oversized ? "exclamationmark.triangle.fill" : nil
+                        )
+                        .help(specBudgetTooltip(spec, l10n: l10n))
                     }
 
                     Spacer(minLength: 4)
@@ -470,6 +454,7 @@ struct DocsSpecTabView: View {
                         MarkdownRendererView(
                             markdown: spec.content,
                             isChinese: l10n.isChinese,
+                            hiddenFrontmatterKeys: spec.pathGlobs.isEmpty ? [] : ["paths"],
                             onOpenURL: { url in
                                 store.handleMarkdownLink(
                                     url,
@@ -495,11 +480,7 @@ struct DocsSpecTabView: View {
 
                 EmptyStatePlaceholder(
                     systemImage: "doc.text.magnifyingglass",
-                    title: l10n.t("Select a Spec", "选择规范文档"),
-                    subtitle: l10n.t(
-                        "Choose a specification from the tree on the left to inspect its globs, health, and guidelines.",
-                        "从左侧目录树中选择一份规范以查看路径匹配规则、完整度与详细内容。"
-                    )
+                    title: l10n.t("Select a Spec", "选择规范文档")
                 )
                 .frame(maxHeight: .infinity)
             }
