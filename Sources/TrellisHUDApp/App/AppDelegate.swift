@@ -122,15 +122,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     // MARK: Services
 
     private func startFileWatcher() {
-        let watcher = FSEventsWatcher(debounceInterval: 0.30) { [weak self] kind in
+        let watcher = FSEventsWatcher(debounceInterval: 0.30) { [weak self] batch in
             Task { @MainActor in
-                guard let self else { return }
-                switch kind {
-                case .channel:
-                    self.store.refreshChannelsOnly()
-                case .workspace, .both:
-                    self.store.refreshAll()
-                }
+                self?.store.handleWorkspaceChange(batch)
             }
         }
         watcher.updatePaths(store.projects.map { "\($0.path)/.trellis" })

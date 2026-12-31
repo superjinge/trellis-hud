@@ -1496,6 +1496,9 @@ public enum TrellisCoreTestRunner {
         try testBridgeTemplatesFindTrellisRootWithNode()
         try testTaskHierarchyOrderingSignalsWorkflowAndConcurrency()
         try testStartCommitSharedBranchChecklistAndSelectionPolicy()
+        try testWorkspaceChangeClassifierScopesAndBatchMerging()
+        try testWorkspaceRefreshPlanRoutingSelectedAndOtherProjects()
+        try testProjectScannerArchiveCacheHitInvalidationAndEviction()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {

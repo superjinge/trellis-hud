@@ -1,30 +1,25 @@
 import CoreServices
 import Foundation
+import TrellisCore
 
 /// Native macOS FSEvents watcher with 300ms trailing debounce.
-/// Watches all discovered `.trellis/` directories plus `~/.trellis/channels/`.
+/// Watches all discovered `.trellis/` directories plus `~/.trellis/channels/` and emits granular `WorkspaceChangeBatch` values.
 public final class FSEventsWatcher: @unchecked Sendable {
-    public enum ChangeKind: Sendable {
-        case workspace
-        case channel
-        case both
-    }
-
     private let queue = DispatchQueue(label: "com.superjinge.trellis-hud.fsevents", qos: .utility)
     private let queueKey = DispatchSpecificKey<UInt8>()
     private let debounceInterval: TimeInterval
-    private let onChange: @Sendable (ChangeKind) -> Void
+    private let onChange: @Sendable (WorkspaceChangeBatch) -> Void
 
     private var streamRef: FSEventStreamRef?
     private var watchedPaths: [String] = []
     private var pendingDebounce: DispatchWorkItem?
-    private var pendingKind: ChangeKind?
+    private var pendingBatch: WorkspaceChangeBatch?
     private let channelsRoot: String
 
     public init(
         debounceInterval: TimeInterval = 0.30,
         channelsRoot: String? = nil,
-        onChange: @escaping @Sendable (ChangeKind) -> Void
+        onChange: @escaping @Sendable (WorkspaceChangeBatch) -> Void
     ) {
         self.debounceInterval = debounceInterval
         self.channelsRoot = channelsRoot
@@ -73,7 +68,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
     private func stopLocked() {
         pendingDebounce?.cancel()
         pendingDebounce = nil
-        pendingKind = nil
+        pendingBatch = nil
         tearDownStreamLocked()
     }
 
@@ -138,74 +133,22 @@ public final class FSEventsWatcher: @unchecked Sendable {
     }
 
     private func handleRawPaths(_ paths: [String]) {
-        var sawChannel = false
-        var sawWorkspace = false
+        let incoming = WorkspaceChangeClassifier.classify(paths: paths, channelsRoot: channelsRoot)
+        guard !incoming.isEmpty else { return }
 
-        for path in paths {
-            if path.hasPrefix(channelsRoot) || path.contains("/.trellis/channels/") {
-                if path.hasSuffix(".jsonl") || path.hasSuffix(".json") || path.hasSuffix("/channels") {
-                    sawChannel = true
-                }
-            } else if isRelevantWorkspacePath(path) {
-                sawWorkspace = true
-            }
-        }
-
-        guard sawChannel || sawWorkspace else { return }
-
-        let incoming: ChangeKind = switch (sawWorkspace, sawChannel) {
-        case (true, true): .both
-        case (true, false): .workspace
-        case (false, true): .channel
-        case (false, false): .workspace
-        }
-
-        switch (pendingKind, incoming) {
-        case (nil, _):
-            pendingKind = incoming
-        case (.both, _), (_, .both):
-            pendingKind = .both
-        case (.workspace, .channel), (.channel, .workspace):
-            pendingKind = .both
-        default:
-            break
+        if let existing = pendingBatch {
+            pendingBatch = existing.merging(incoming)
+        } else {
+            pendingBatch = incoming
         }
 
         pendingDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let kind = self.pendingKind else { return }
-            self.pendingKind = nil
-            self.onChange(kind)
+            guard let self, let batch = self.pendingBatch else { return }
+            self.pendingBatch = nil
+            self.onChange(batch)
         }
         pendingDebounce = work
         queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
-    }
-
-    private func isRelevantWorkspacePath(_ path: String) -> Bool {
-        if path.contains("/.trellis/tasks/") {
-            let file = URL(fileURLWithPath: path).lastPathComponent
-            if file == "task.json" || file == "implement.jsonl" || file == "check.jsonl" || file.hasSuffix(".md") {
-                return true
-            }
-        }
-        if path.contains("/.trellis/spec/") && path.hasSuffix(".md") {
-            return true
-        }
-        if path.contains("/.trellis/workspace/") && path.hasSuffix(".md") {
-            return true
-        }
-        if path.contains("/.trellis/.runtime/sessions/") && path.hasSuffix(".json") {
-            return true
-        }
-        if path.contains("/.trellis/workflows/") && path.hasSuffix(".md") {
-            return true
-        }
-        if path.hasSuffix("/.trellis/.current-task")
-            || path.hasSuffix("/.trellis/config.yaml")
-            || path.hasSuffix("/.trellis/workflow.md")
-            || path.hasSuffix("/.trellis/.developer") {
-            return true
-        }
-        return false
     }
 }

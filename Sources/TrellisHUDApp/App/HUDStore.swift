@@ -427,11 +427,15 @@ public final class HUDStore {
     private var refreshTask: Task<Void, Never>?
     private var projectDetailTask: Task<Void, Never>?
     private var gitRefreshTask: Task<Void, Never>?
+    private var runtimeSessionTask: Task<Void, Never>?
+    private var incrementalWorkspaceTask: Task<Void, Never>?
+    private var sidebarRefreshTask: Task<Void, Never>?
     private var historyTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var sessionRegistry: SessionRegistry = SessionRegistry()
     private var alertedSessionTimestamps: [String: Date] = [:]
     private var historyLoadedForProject: String?
+    private var archivedLoadedForProject: String?
     private var historyDirty: Bool = true
     private var lastLoadedDocTaskDir: String?
     private var lastObservedRuntimeTaskId: String?
@@ -827,6 +831,9 @@ public final class HUDStore {
 
     public func selectProject(_ path: String?) {
         guard selectedProjectPath != path else { return }
+        runtimeSessionTask?.cancel()
+        incrementalWorkspaceTask?.cancel()
+        sidebarRefreshTask?.cancel()
         selectedProjectPath = path
         config.selectedProjectPath = path
         persistConfig()
@@ -841,6 +848,7 @@ public final class HUDStore {
         upgradeActionResult = nil
         isUpgradePopoverOpen = false
         archivedTasks = []
+        archivedLoadedForProject = nil
         journals = []
         memorySessions = []
         historyDirty = true
@@ -985,11 +993,68 @@ public final class HUDStore {
         return true
     }
 
-    // MARK: Refresh Pipeline (Equality-Guarded, Zero Double-Scan, Lazy History)
+    // MARK: Refresh Pipeline (Equality-Guarded, Incremental FSEvents Routing, Lazy History)
+
+    public func handleWorkspaceChange(_ batch: WorkspaceChangeBatch) {
+        let plan = WorkspaceChangeClassifier.planRefresh(
+            batch: batch,
+            selectedProjectPath: selectedProjectPath,
+            selectedTabIsHistory: selectedTab == .history
+        )
+        guard !plan.isEmpty else { return }
+
+        if plan.refreshProjects {
+            refreshAll()
+            return
+        }
+
+        if plan.refreshChannels {
+            refreshChannelsOnly()
+        }
+
+        if plan.refreshRuntimeSessionOnly {
+            refreshRuntimeSessionsOnly()
+        } else if plan.refreshActiveTasks || plan.refreshArchivedTasks {
+            refreshSelectedProjectIncremental(
+                refreshActiveTasks: plan.refreshActiveTasks,
+                refreshArchivedTasks: plan.refreshArchivedTasks,
+                refreshSpecsAndGit: plan.refreshSpecsAndGit,
+                markHistoryDirty: plan.markHistoryDirty,
+                refreshHistory: plan.refreshHistory
+            )
+        } else {
+            if plan.refreshSpecsAndGit {
+                refreshSpecsAndGitForSelectedTask(force: true)
+            }
+            if plan.markHistoryDirty {
+                historyDirty = true
+                if plan.refreshHistory {
+                    refreshHistory()
+                }
+            }
+        }
+
+        let normalizedSelected = selectedProjectPath
+            .map { ConfigStore.normalizePath($0) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let otherSidebarPaths: Set<String>
+        if plan.refreshActiveTasks || plan.refreshArchivedTasks, let normalizedSelected {
+            otherSidebarPaths = plan.refreshSidebarProjectPaths.subtracting([normalizedSelected])
+        } else {
+            otherSidebarPaths = plan.refreshSidebarProjectPaths
+        }
+        if !otherSidebarPaths.isEmpty {
+            refreshSidebarProjects(paths: otherSidebarPaths)
+        }
+    }
 
     public func refreshAll(forceVersionProbe: Bool = false) {
         refreshTask?.cancel()
+        projectDetailTask?.cancel()
         gitRefreshTask?.cancel()
+        runtimeSessionTask?.cancel()
+        incrementalWorkspaceTask?.cancel()
+        sidebarRefreshTask?.cancel()
         if !isRefreshing { isRefreshing = true }
         let currentProvider = provider
         let roots = config.roots
@@ -1002,6 +1067,7 @@ public final class HUDStore {
             let (discovered, cliVersion) = await Task.detached(priority: .userInitiated) {
                 if forceVersionProbe {
                     TrellisCLIResolver.invalidateVersionCache()
+                    ProjectScanner.clearArchiveCache()
                 }
                 return (
                     currentProvider.discoverProjects(roots, dynamicProjects),
@@ -1072,6 +1138,9 @@ public final class HUDStore {
     public func refreshSelectedProjectDetails() {
         projectDetailTask?.cancel()
         gitRefreshTask?.cancel()
+        runtimeSessionTask?.cancel()
+        incrementalWorkspaceTask?.cancel()
+        sidebarRefreshTask?.cancel()
         let currentProvider = provider
         let targetProject = selectedProjectPath
         let preferredTaskId = selectedTaskId
@@ -1106,6 +1175,7 @@ public final class HUDStore {
     ) {
         if activeTasks != workspace.activeTasks { activeTasks = workspace.activeTasks }
         if archivedTasks != workspace.archivedTasks { archivedTasks = workspace.archivedTasks }
+        archivedLoadedForProject = projectPath
         if specs != workspace.specs { specs = workspace.specs }
         if gitStatus != workspace.gitStatus { gitStatus = workspace.gitStatus }
 
@@ -1197,14 +1267,262 @@ public final class HUDStore {
         )
     }
 
-    /// Re-scans Git status & spec coverage only when switching to a task whose effective git directory
-    /// (its existing `worktree_path`, or the main project path) differs from the currently loaded `gitStatus`.
+    private func refreshRuntimeSessionsOnly() {
+        guard let targetProject = selectedProjectPath else { return }
+        runtimeSessionTask?.cancel()
+
+        runtimeSessionTask = Task { [weak self] in
+            let (runtimeTaskDir, sessionsByTask) = await Task.detached(priority: .userInitiated) {
+                (
+                    ProjectScanner.resolveCurrentTaskDir(projectPath: targetProject),
+                    ProjectScanner.scanRuntimeSessions(projectPath: targetProject)
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard self.selectedProjectPath == targetProject else { return }
+
+            let updatedTasks = self.activeTasks.map { task in
+                var copy = task
+                let dirName = (task.dir as NSString).lastPathComponent
+                let nextSessions = task.archived
+                    ? []
+                    : (sessionsByTask[dirName] ?? sessionsByTask[task.record.id] ?? [])
+                copy.activeSessionIds = nextSessions
+                return copy
+            }
+            if self.activeTasks != updatedTasks {
+                self.activeTasks = updatedTasks
+            }
+
+            let runtimeTaskId = runtimeTaskDir.flatMap { dirName in
+                self.activeTasks.first(where: { $0.dir == dirName || $0.record.id == dirName })?.id
+            }
+            let previousRuntimeTaskId = self.lastObservedRuntimeTaskId
+            if self.runtimeCurrentTaskId != runtimeTaskId {
+                self.runtimeCurrentTaskId = runtimeTaskId
+            }
+            self.lastObservedRuntimeTaskId = runtimeTaskId
+
+            let previousWorktree = self.selectedTask?.existingWorktreePath
+            let availableIds = self.activeTasks.map(\.id)
+            let runtimeChanged = runtimeTaskId != nil && runtimeTaskId != previousRuntimeTaskId
+            if self.autoFollowFocus, !self.isExpanded, runtimeChanged, let runtimeTaskId, availableIds.contains(runtimeTaskId) {
+                self.selectedTaskId = runtimeTaskId
+            } else {
+                self.selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+                    preferred: self.selectedTaskId,
+                    currentTaskId: runtimeTaskId,
+                    availableIds: availableIds
+                )
+            }
+            if self.selectedTask?.existingWorktreePath != previousWorktree {
+                self.refreshSpecsAndGitForSelectedTaskIfNeeded()
+            }
+        }
+    }
+
+    private func refreshSelectedProjectIncremental(
+        refreshActiveTasks: Bool,
+        refreshArchivedTasks: Bool,
+        refreshSpecsAndGit: Bool,
+        markHistoryDirty: Bool,
+        refreshHistory shouldRefreshHistory: Bool
+    ) {
+        guard let targetProject = selectedProjectPath else { return }
+        incrementalWorkspaceTask?.cancel()
+        if refreshActiveTasks {
+            runtimeSessionTask?.cancel()
+        }
+        if refreshSpecsAndGit {
+            gitRefreshTask?.cancel()
+        }
+
+        let currentProvider = provider
+        let preferredTaskId = selectedTaskId
+        let shouldScanArchive = refreshArchivedTasks || archivedLoadedForProject != targetProject
+        let cachedArchived = archivedTasks
+        let existingSpecs = specs
+        let existingGit = gitStatus
+
+        incrementalWorkspaceTask = Task { [weak self] in
+            if refreshActiveTasks {
+                let result = await Task.detached(priority: .userInitiated) {
+                    let rawActive = currentProvider.scanActiveTasks(targetProject)
+                    let runtimeTaskDir = ProjectScanner.resolveCurrentTaskDir(projectPath: targetProject)
+                    let runtimeTaskId = runtimeTaskDir.flatMap { dirName in
+                        rawActive.first(where: { $0.dir == dirName || $0.record.id == dirName })?.id
+                    }
+                    let resolvedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+                        preferred: preferredTaskId,
+                        currentTaskId: runtimeTaskId,
+                        availableIds: rawActive.map(\.id)
+                    )
+                    let preferredGitPath = resolvedTaskId
+                        .flatMap { id in rawActive.first(where: { $0.id == id }) }?
+                        .existingWorktreePath
+                    let specRefs = rawActive.flatMap(\.artifacts.specRefs)
+                    let specsAndGit = refreshSpecsAndGit
+                        ? currentProvider.scanSpecsAndGit(targetProject, preferredGitPath, specRefs)
+                        : (existingSpecs, existingGit)
+                    let gitEnriched = ProjectScanner.enrichTasksWithGit(
+                        rawActive,
+                        gitStatus: specsAndGit.1,
+                        projectPath: targetProject
+                    )
+                    let archived = shouldScanArchive
+                        ? currentProvider.scanArchivedTasks(targetProject)
+                        : cachedArchived
+                    let active = TaskHierarchy.applyHierarchySignals(to: gitEnriched, archivedTasks: archived)
+                    return (
+                        active: active,
+                        archived: archived,
+                        specs: specsAndGit.0,
+                        gitStatus: specsAndGit.1,
+                        scannedWorktreePath: preferredGitPath,
+                        runtimeTaskId: runtimeTaskId
+                    )
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                guard self.selectedProjectPath == targetProject else { return }
+
+                if self.activeTasks != result.active { self.activeTasks = result.active }
+                if shouldScanArchive {
+                    if self.archivedTasks != result.archived { self.archivedTasks = result.archived }
+                    self.archivedLoadedForProject = targetProject
+                }
+                if refreshSpecsAndGit {
+                    if self.specs != result.specs { self.specs = result.specs }
+                    if self.gitStatus != result.gitStatus { self.gitStatus = result.gitStatus }
+                }
+
+                let runtimeTaskId = result.runtimeTaskId
+                let previousRuntimeTaskId = self.lastObservedRuntimeTaskId
+                if self.runtimeCurrentTaskId != runtimeTaskId {
+                    self.runtimeCurrentTaskId = runtimeTaskId
+                }
+                self.lastObservedRuntimeTaskId = runtimeTaskId
+
+                let availableIds = self.activeTasks.map(\.id)
+                let runtimeChanged = runtimeTaskId != nil && runtimeTaskId != previousRuntimeTaskId
+                if self.autoFollowFocus, !self.isExpanded, runtimeChanged, let runtimeTaskId, availableIds.contains(runtimeTaskId) {
+                    self.selectedTaskId = runtimeTaskId
+                } else {
+                    self.selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+                        preferred: self.selectedTaskId,
+                        currentTaskId: runtimeTaskId,
+                        availableIds: availableIds
+                    )
+                }
+
+                if self.selectedSpecPath == nil || !self.specs.contains(where: { $0.relativePath == self.selectedSpecPath }) {
+                    self.selectedSpecPath = self.specs.first?.relativePath
+                }
+                if let docPath = self.selectedDocPath ?? self.selectedTask?.artifacts.documentPaths.first {
+                    self.loadDocument(docPath, silentIfSamePath: true)
+                } else {
+                    if self.selectedDocPath != nil { self.selectedDocPath = nil }
+                    if !self.selectedDocContent.isEmpty { self.selectedDocContent = "" }
+                    self.lastLoadedDocTaskDir = nil
+                }
+                if self.selectedTask?.existingWorktreePath != result.scannedWorktreePath {
+                    self.refreshSpecsAndGitForSelectedTaskIfNeeded()
+                }
+                self.patchSelectedProjectSummary(projectPath: targetProject)
+            } else {
+                let archived = await Task.detached(priority: .userInitiated) {
+                    currentProvider.scanArchivedTasks(targetProject)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                guard self.selectedProjectPath == targetProject else { return }
+
+                if self.archivedTasks != archived { self.archivedTasks = archived }
+                self.archivedLoadedForProject = targetProject
+                let reconciled = TaskHierarchy.applyHierarchySignals(
+                    to: self.activeTasks,
+                    archivedTasks: archived
+                )
+                if self.activeTasks != reconciled { self.activeTasks = reconciled }
+                if refreshSpecsAndGit {
+                    self.refreshSpecsAndGitForSelectedTask(force: true)
+                }
+                self.patchSelectedProjectSummary(projectPath: targetProject)
+            }
+
+            if markHistoryDirty, let self {
+                self.historyDirty = true
+                if shouldRefreshHistory {
+                    self.refreshHistory()
+                }
+            }
+        }
+    }
+
+    private func patchSelectedProjectSummary(projectPath: String) {
+        let normalizedTarget = ConfigStore.normalizePath(projectPath)
+        guard let idx = projects.firstIndex(where: { ConfigStore.normalizePath($0.path) == normalizedTarget }) else {
+            return
+        }
+        var updated = projects[idx]
+        updated.activeTaskCount = activeTasks.count
+        if archivedLoadedForProject == projectPath {
+            updated.archivedTaskCount = archivedTasks.count
+        }
+        updated.lastActivity = activeTasks.map(\.mtime).max()
+        if projects[idx] != updated {
+            var nextProjects = projects
+            nextProjects[idx] = updated
+            projects = nextProjects
+        }
+    }
+
+    private func refreshSidebarProjects(paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        let existingByPath = Dictionary(
+            uniqueKeysWithValues: projects.map { (ConfigStore.normalizePath($0.path), $0) }
+        )
+        let targetPaths = paths
+            .map { ConfigStore.normalizePath($0) }
+            .filter { existingByPath[$0] != nil }
+        guard !targetPaths.isEmpty else { return }
+
+        sidebarRefreshTask?.cancel()
+        sidebarRefreshTask = Task { [weak self] in
+            let updatedInfos = await Task.detached(priority: .utility) {
+                var infos: [String: ProjectInfo] = [:]
+                for path in targetPaths {
+                    infos[path] = ProjectScanner.scanProjectInfo(projectPath: path)
+                }
+                return infos
+            }.value
+            guard !Task.isCancelled, let self else { return }
+
+            var nextProjects = self.projects
+            var changed = false
+            for idx in nextProjects.indices {
+                let key = ConfigStore.normalizePath(nextProjects[idx].path)
+                if let info = updatedInfos[key], nextProjects[idx] != info {
+                    nextProjects[idx] = info
+                    changed = true
+                }
+            }
+            if changed {
+                self.projects = nextProjects
+            }
+        }
+    }
+
+    /// Re-scans Git status & spec coverage when switching to a task whose effective git directory
+    /// differs from the currently loaded `gitStatus` (or unconditionally when `force` is `true`).
     private func refreshSpecsAndGitForSelectedTaskIfNeeded() {
+        refreshSpecsAndGitForSelectedTask(force: false)
+    }
+
+    private func refreshSpecsAndGitForSelectedTask(force: Bool) {
         guard let targetProject = selectedProjectPath else { return }
         let desiredWorktree = selectedTask?.existingWorktreePath
         let desiredGitDir = desiredWorktree ?? ConfigStore.normalizePath(targetProject)
         gitRefreshTask?.cancel()
-        if let current = gitStatus, current.projectPath == desiredGitDir {
+        if !force, let current = gitStatus, current.projectPath == desiredGitDir {
             return
         }
 
@@ -1246,6 +1564,7 @@ public final class HUDStore {
             guard !Task.isCancelled, let self else { return }
 
             if self.archivedTasks != result.0 { self.archivedTasks = result.0 }
+            self.archivedLoadedForProject = targetProject
             if self.journals != result.1 { self.journals = result.1 }
             if self.memorySessions != result.2 { self.memorySessions = result.2 }
             self.completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

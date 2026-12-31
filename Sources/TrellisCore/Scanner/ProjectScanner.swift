@@ -1,8 +1,35 @@
 import Foundation
+import os
 
 /// Discovers Trellis projects and scans active/archived tasks, artifacts, real Markdown checklists,
 /// and accurate workflow phases.
 public enum ProjectScanner: Sendable {
+    private struct FileStatSignature: Equatable, Sendable {
+        let mtime: Date
+        let size: UInt64
+    }
+
+    private struct ArchiveTaskSignature: Equatable, Sendable {
+        let taskDirMtime: Date?
+        let trackedFiles: [String: FileStatSignature]
+        let researchDirMtime: Date?
+        let researchFiles: [String: FileStatSignature]
+    }
+
+    private struct CachedArchiveTask: Sendable {
+        let signature: ArchiveTaskSignature
+        let workflowCacheKey: String
+        let snapshot: TaskSnapshot
+    }
+
+    private static let archiveCache = OSAllocatedUnfairLock(
+        initialState: [String: [String: CachedArchiveTask]]()
+    )
+
+    /// Clears cached archived-task snapshots (invoked on manual force refresh and tests).
+    public static func clearArchiveCache() {
+        archiveCache.withLock { $0.removeAll() }
+    }
     public static let skippedDirectories: Set<String> = [
         ".git",
         "node_modules",
@@ -185,6 +212,7 @@ public enum ProjectScanner: Sendable {
 
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: archiveDir, isDirectory: &isDir), isDir.boolValue else {
+            archiveCache.withLock { _ = $0.removeValue(forKey: normalizedProject) }
             return []
         }
 
@@ -197,6 +225,10 @@ public enum ProjectScanner: Sendable {
             developerWorkflow: devWorkflow,
             configWorkflow: configWorkflow
         ).definition
+        let workflowCacheKey = "\(defaultResolvedWorkflow.id ?? "")|\(defaultResolvedWorkflow.sourcePath)|\(defaultResolvedWorkflow.isParsedFromFile)|\(defaultResolvedWorkflow.warning ?? "")|\(defaultResolvedWorkflow.requiresContextCuration)"
+        let existingCache = archiveCache.withLock { $0[normalizedProject] ?? [:] }
+        var updatedCache: [String: CachedArchiveTask] = [:]
+        updatedCache.reserveCapacity(existingCache.count)
 
         var snapshots: [TaskSnapshot] = []
         scanArchiveRecursive(
@@ -207,8 +239,14 @@ public enum ProjectScanner: Sendable {
             developerWorkflow: devWorkflow,
             configWorkflow: configWorkflow,
             defaultWorkflowDefinition: defaultResolvedWorkflow,
+            workflowCacheKey: workflowCacheKey,
+            existingCache: existingCache,
+            updatedCache: &updatedCache,
             into: &snapshots
         )
+
+        let finalCache = updatedCache
+        archiveCache.withLock { $0[normalizedProject] = finalCache }
 
         return snapshots.sorted { lhs, rhs in
             let lKey = lhs.record.completedAt ?? lhs.record.createdAt ?? ""
@@ -518,6 +556,9 @@ public enum ProjectScanner: Sendable {
         developerWorkflow: String?,
         configWorkflow: String?,
         defaultWorkflowDefinition: WorkflowDefinition,
+        workflowCacheKey: String,
+        existingCache: [String: CachedArchiveTask],
+        updatedCache: inout [String: CachedArchiveTask],
         into snapshots: inout [TaskSnapshot]
     ) {
         let fm = FileManager.default
@@ -531,6 +572,14 @@ public enum ProjectScanner: Sendable {
 
             let taskJsonPath = (path as NSString).appendingPathComponent("task.json")
             if fm.fileExists(atPath: taskJsonPath) {
+                let signature = computeArchiveTaskSignature(taskDir: path, fm: fm)
+                if let cached = existingCache[path],
+                   cached.workflowCacheKey == workflowCacheKey,
+                   cached.signature == signature {
+                    updatedCache[path] = cached
+                    snapshots.append(cached.snapshot)
+                    continue
+                }
                 let relDir = relativePath(from: tasksDir, to: path)
                 if let snapshot = scanTaskDirectory(
                     dirName: entry,
@@ -544,6 +593,11 @@ public enum ProjectScanner: Sendable {
                     configWorkflow: configWorkflow,
                     defaultWorkflowDefinition: defaultWorkflowDefinition
                 ) {
+                    updatedCache[path] = CachedArchiveTask(
+                        signature: signature,
+                        workflowCacheKey: workflowCacheKey,
+                        snapshot: snapshot
+                    )
                     snapshots.append(snapshot)
                 }
             } else {
@@ -555,10 +609,59 @@ public enum ProjectScanner: Sendable {
                     developerWorkflow: developerWorkflow,
                     configWorkflow: configWorkflow,
                     defaultWorkflowDefinition: defaultWorkflowDefinition,
+                    workflowCacheKey: workflowCacheKey,
+                    existingCache: existingCache,
+                    updatedCache: &updatedCache,
                     into: &snapshots
                 )
             }
         }
+    }
+
+    private static func computeArchiveTaskSignature(taskDir: String, fm: FileManager) -> ArchiveTaskSignature {
+        let taskDirMtime = fileModDate(taskDir, fm: fm)
+        var trackedFiles: [String: FileStatSignature] = [:]
+
+        if let entries = try? fm.contentsOfDirectory(atPath: taskDir) {
+            for name in entries {
+                guard name == "task.json"
+                    || name == "implement.jsonl"
+                    || name == "check.jsonl"
+                    || name.hasSuffix(".md")
+                else { continue }
+                let fullPath = (taskDir as NSString).appendingPathComponent(name)
+                if let sig = fileStatSignature(fullPath, fm: fm) {
+                    trackedFiles[name] = sig
+                }
+            }
+        }
+
+        let researchDir = (taskDir as NSString).appendingPathComponent("research")
+        let researchDirMtime = fileModDate(researchDir, fm: fm)
+        var researchFiles: [String: FileStatSignature] = [:]
+        if let entries = try? fm.contentsOfDirectory(atPath: researchDir) {
+            for name in entries where name.hasSuffix(".md") {
+                let fullPath = (researchDir as NSString).appendingPathComponent(name)
+                if let sig = fileStatSignature(fullPath, fm: fm) {
+                    researchFiles[name] = sig
+                }
+            }
+        }
+
+        return ArchiveTaskSignature(
+            taskDirMtime: taskDirMtime,
+            trackedFiles: trackedFiles,
+            researchDirMtime: researchDirMtime,
+            researchFiles: researchFiles
+        )
+    }
+
+    private static func fileStatSignature(_ path: String, fm: FileManager) -> FileStatSignature? {
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let mtime = attrs[.modificationDate] as? Date
+        else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        return FileStatSignature(mtime: mtime, size: size)
     }
 
     private static func countArchivedTasks(projectPath: String) -> Int {
@@ -906,7 +1009,7 @@ public enum ProjectScanner: Sendable {
         return 0.0
     }
 
-    private static func scanRuntimeSessions(projectPath: String) -> [String: [String]] {
+    public static func scanRuntimeSessions(projectPath: String) -> [String: [String]] {
         let dir = (projectPath as NSString).appendingPathComponent(".trellis/.runtime/sessions")
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return [:] }
