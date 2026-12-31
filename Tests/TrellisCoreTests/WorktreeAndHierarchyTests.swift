@@ -383,7 +383,8 @@ extension TrellisCoreTestRunner {
             "Expected taskId 12-20-wt-ref via linked worktree prefix, got \(wtPrefixEvent.taskId ?? "nil")"
         )
 
-        // Unrelated project prefix must be rejected by tokenBelongsToProject
+        // Unrelated project prefix must be rejected by tokenBelongsToProject;
+        // fallback prefers .runtime/sessions ahead of legacy .current-task (matching ProjectScanner.resolveCurrentTaskDir).
         let otherPrefixPayload = """
         {
           "session_id": "sess-no-runtime",
@@ -395,8 +396,8 @@ extension TrellisCoreTestRunner {
         """
         let otherPrefixEvent = try HookEventParser.parsePayload(otherPrefixPayload, overrides: HookOverrides(agent: "claude"))
         try assertTrue(
-            otherPrefixEvent.taskId == "12-22-current-task",
-            "Unrelated project task reference must be ignored by tokenBelongsToProject, got \(otherPrefixEvent.taskId ?? "nil")"
+            otherPrefixEvent.taskId == "12-21-session-task",
+            "Unrelated project task reference must be ignored by tokenBelongsToProject and fall back to runtimeTaskForProject, got \(otherPrefixEvent.taskId ?? "nil")"
         )
 
         // 4. classifyTool maps trellis-decompose and swarm

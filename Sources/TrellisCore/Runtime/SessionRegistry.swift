@@ -27,6 +27,15 @@ public struct SessionRegistry: Sendable {
         ".ended", "_ended", "-ended",
     ]
 
+    private static let turnStartEvents: Set<String> = [
+        "userpromptsubmit",
+        "user_prompt_submit",
+        "beforeagent",
+        "before_agent",
+        "preinvocation",
+        "pre_invocation",
+    ]
+
     public init(
         activeTimeoutSeconds: TimeInterval = 300,
         registeredTimeoutSeconds: TimeInterval = 90,
@@ -47,6 +56,7 @@ public struct SessionRegistry: Sendable {
     public mutating func apply(_ event: HookEvent) -> Bool {
         let lowerEvent = event.eventName.lowercased()
         let isTerminal = Self.isTerminalEvent(lowerEvent)
+        let isTurnStart = Self.turnStartEvents.contains(lowerEvent)
         let derivedStatus = Self.deriveStatus(lowerEvent: lowerEvent, isTerminal: isTerminal, isError: event.isError)
         let eventDate = Date(timeIntervalSince1970: TimeInterval(event.timestamp))
         let normalizedProject = event.project.isEmpty ? "" : ConfigStore.normalizePath(event.project)
@@ -56,7 +66,7 @@ public struct SessionRegistry: Sendable {
             sessionId: event.sessionId,
             agent: event.agent,
             projectPath: normalizedProject,
-            taskId: event.taskId,
+            taskId: event.taskId.flatMap { $0.isEmpty ? nil : $0 },
             status: .idle,
             eventName: event.eventName,
             startedAt: eventDate,
@@ -67,8 +77,12 @@ public struct SessionRegistry: Sendable {
             if eventDate < existing.updatedAt {
                 return false
             }
-            // Reject same-second non-terminal events so late PreToolUse/PostToolUse cannot overwrite Stop/SessionEnd.
-            if eventDate == existing.updatedAt && Self.isTerminalEvent(existing.eventName.lowercased()) && !isTerminal {
+            // Reject same-second non-terminal events so late PreToolUse/PostToolUse cannot overwrite Stop/SessionEnd,
+            // while allowing explicit turn-start events (e.g. UserPromptSubmit) to begin the next turn.
+            if eventDate == existing.updatedAt
+                && Self.isTerminalEvent(existing.eventName.lowercased())
+                && !isTerminal
+                && !isTurnStart {
                 return false
             }
         }
@@ -79,8 +93,8 @@ public struct SessionRegistry: Sendable {
         if !normalizedProject.isEmpty {
             session.projectPath = normalizedProject
         }
-        if let taskId = event.taskId, !taskId.isEmpty {
-            session.taskId = taskId
+        if let taskId = event.taskId {
+            session.taskId = taskId.isEmpty ? nil : taskId
         }
         if let action = event.action {
             session.lastAction = action
@@ -89,6 +103,7 @@ public struct SessionRegistry: Sendable {
         session.status = derivedStatus
         session.eventName = event.eventName
         session.updatedAt = eventDate
+        session.staleSince = nil
 
         // Preserve the last meaningful tool/activity when a terminal event (Stop / session.idle) arrives.
         if !isTerminal {
@@ -125,10 +140,18 @@ public struct SessionRegistry: Sendable {
             case .working, .waitingPermission, .waitingQuestion, .failed:
                 if age > activeTimeoutSeconds {
                     session.status = .stale
+                    session.staleSince = now
                     changed = true
                 }
                 next[id] = session
-            case .idle, .done, .stale:
+            case .stale:
+                let staleAge = max(0, now.timeIntervalSince(session.staleSince ?? session.updatedAt))
+                if staleAge <= registeredTimeoutSeconds {
+                    next[id] = session
+                } else {
+                    changed = true
+                }
+            case .idle, .done:
                 if age <= registeredTimeoutSeconds {
                     next[id] = session
                 } else {
@@ -186,11 +209,9 @@ public struct SessionRegistry: Sendable {
     // MARK: - Classification Helpers
 
     private static func canonicalPathKey(_ raw: String) -> String {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.count > 1 && trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        return trimmed.lowercased()
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return ConfigStore.normalizePath(trimmed).lowercased()
     }
 
     public static func isTerminalEvent(_ lower: String) -> Bool {
@@ -201,14 +222,14 @@ public struct SessionRegistry: Sendable {
     }
 
     private static func deriveStatus(lowerEvent: String, isTerminal: Bool, isError: Bool) -> RuntimeStatus {
+        if isTerminal {
+            return isError ? .failed : .done
+        }
         if lowerEvent.contains("permission") {
             return .waitingPermission
         }
         if lowerEvent.contains("question") || lowerEvent.contains("askuser") {
             return .waitingQuestion
-        }
-        if isTerminal {
-            return isError ? .failed : .done
         }
         if lowerEvent == "sessionstart" || lowerEvent == "session_start" {
             return .idle

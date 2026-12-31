@@ -22,12 +22,7 @@ public struct SpecBudgetLimits: Sendable, Codable, Equatable, Hashable {
         softMaxChars: Int = defaultSoftMaxChars
     ) {
         self.hardMaxBytes = max(0, hardMaxBytes)
-        let clampedSoft = max(0, softMaxChars)
-        if self.hardMaxBytes > 0 && clampedSoft > self.hardMaxBytes {
-            self.softMaxChars = self.hardMaxBytes
-        } else {
-            self.softMaxChars = clampedSoft
-        }
+        self.softMaxChars = max(0, softMaxChars)
     }
 }
 

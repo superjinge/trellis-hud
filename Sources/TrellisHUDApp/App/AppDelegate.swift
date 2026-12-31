@@ -38,6 +38,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         NSApp.setActivationPolicy(.accessory)
 
         wireStoreServices()
+        observeReopenNotifications()
 
         let controller = HUDPanelController(store: store)
         self.panelController = controller
@@ -50,7 +51,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         startFileWatcher()
         startSocketServer()
         registerGlobalHotKeys()
-        observeReopenNotifications()
         requestNotificationAuthorizationIfBundled()
         startStalePruneTimer()
 
@@ -145,11 +145,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     }
 
     private func startStalePruneTimer() {
-        stalePruneTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.store.pruneStaleSessions()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        stalePruneTimer = timer
     }
 
     // MARK: Optional Menu Bar Icon (`NSStatusItem`)
@@ -326,6 +328,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         )
         if installStatus != noErr {
             fputs("[TrellisHUD] InstallEventHandler failed with OSStatus \(installStatus)\n", stderr)
+            return
         }
 
         let modifiers = UInt32(cmdKey | optionKey)

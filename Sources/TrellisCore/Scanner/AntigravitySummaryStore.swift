@@ -54,7 +54,7 @@ internal enum AntigravitySummaryStore: Sendable {
             return cached
         }
 
-        guard let loaded = queryCatalog(dbPath: dbPath, hasActiveWal: stamp.walSize > 0) else {
+        guard let loaded = queryCatalog(dbPath: dbPath) else {
             return [:]
         }
 
@@ -105,13 +105,11 @@ internal enum AntigravitySummaryStore: Sendable {
     // MARK: - SQLite Read-Only Query
 
     private static func queryCatalog(
-        dbPath: String,
-        hasActiveWal: Bool
+        dbPath: String
     ) -> [String: AntigravitySummaryMeta]? {
-        // Use immutable=1 when there is no active WAL so WAL-flagged DBs without -wal/-shm
-        // (such as antigravity-cli/conversation_summaries.db) still open read-only cleanly.
+        // Always open read-only with a busy timeout (never immutable=1) so WAL commits remain visible.
         let fileUri = URL(fileURLWithPath: dbPath).absoluteString
-        let uriString = hasActiveWal ? "\(fileUri)?mode=ro" : "\(fileUri)?mode=ro&immutable=1"
+        let uriString = "\(fileUri)?mode=ro"
 
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
@@ -121,9 +119,7 @@ internal enum AntigravitySummaryStore: Sendable {
         }
         defer { sqlite3_close(db) }
 
-        if hasActiveWal {
-            sqlite3_busy_timeout(db, 200)
-        }
+        sqlite3_busy_timeout(db, 200)
 
         let summaryCols = tableColumns(db: db, tableName: "conversation_summaries")
         guard summaryCols.contains("conversation_id") else {

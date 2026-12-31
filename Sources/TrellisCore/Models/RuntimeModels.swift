@@ -274,6 +274,8 @@ public struct AgentSessionState: Sendable, Codable, Equatable, Identifiable, Has
     public var lastAction: TrellisAction?
     public var startedAt: Date
     public var updatedAt: Date
+    /// Timestamp when the session transitioned from an active state into `.stale`.
+    public var staleSince: Date?
     public var recentActivities: [ActivityEntry]
 
     public init(
@@ -289,6 +291,7 @@ public struct AgentSessionState: Sendable, Codable, Equatable, Identifiable, Has
         lastAction: TrellisAction? = nil,
         startedAt: Date = Date(),
         updatedAt: Date = Date(),
+        staleSince: Date? = nil,
         recentActivities: [ActivityEntry] = []
     ) {
         self.sessionId = sessionId
@@ -303,7 +306,30 @@ public struct AgentSessionState: Sendable, Codable, Equatable, Identifiable, Has
         self.lastAction = lastAction
         self.startedAt = startedAt
         self.updatedAt = updatedAt
+        self.staleSince = staleSince
         self.recentActivities = recentActivities
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, agent, projectPath, taskId, status, eventName, toolName, toolInput, activity, lastAction, startedAt, updatedAt, staleSince, recentActivities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        agent = try c.decode(AgentKind.self, forKey: .agent)
+        projectPath = try c.decode(String.self, forKey: .projectPath)
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        status = try c.decode(RuntimeStatus.self, forKey: .status)
+        eventName = try c.decodeIfPresent(String.self, forKey: .eventName) ?? ""
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        toolInput = try c.decodeIfPresent(ToolActivityInput.self, forKey: .toolInput)
+        activity = try c.decodeIfPresent(String.self, forKey: .activity)
+        lastAction = try c.decodeIfPresent(TrellisAction.self, forKey: .lastAction)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        staleSince = try c.decodeIfPresent(Date.self, forKey: .staleSince)
+        recentActivities = try c.decodeIfPresent([ActivityEntry].self, forKey: .recentActivities) ?? []
     }
 }
 

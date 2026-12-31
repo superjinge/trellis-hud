@@ -300,6 +300,54 @@ extension TrellisCoreTestRunner {
         let eighth = ProjectScanner.scanArchivedTasks(projectPath: tmp.path)
         try assertPolicy(eighth == seventh, "Reload after clearArchiveCache should stay identical")
     }
+
+    public static func testWorkspacePerProjectScopeIsolationMergingAndDottedTaskDirs() throws {
+        let channelsRoot = "/tmp/fake-home/.trellis/channels"
+        let projA = ConfigStore.normalizePath("/tmp/workspace/alpha")
+        let projB = ConfigStore.normalizePath("/tmp/workspace/beta")
+
+        // Dotted task folder names must classify as .activeTasks while .tmp files remain ignored.
+        let dottedBatch = WorkspaceChangeClassifier.classify(
+            paths: [
+                "\(projA)/.trellis/tasks/12-31-v0.8-fix",
+                "\(projA)/.trellis/tasks/12-31-v0.8-fix/note.tmp",
+            ],
+            channelsRoot: channelsRoot
+        )
+        try assertPolicy(
+            dottedBatch.scopesByProject[projA] == [.activeTasks],
+            "Dotted task directory must classify as .activeTasks, got \(dottedBatch.scopesByProject)"
+        )
+
+        // Combined batch: Project A has .activeTasks, Project B has .runtimeSession.
+        let combined = WorkspaceChangeClassifier.classify(
+            paths: [
+                "\(projA)/.trellis/tasks/12-31-live/task.json",
+                "\(projB)/.trellis/.runtime/sessions/s1.json",
+            ],
+            channelsRoot: channelsRoot
+        )
+        try assertPolicy(combined.scopesByProject[projA] == [.activeTasks], "Expected projA .activeTasks")
+        try assertPolicy(combined.scopesByProject[projB] == [.runtimeSession], "Expected projB .runtimeSession")
+
+        // When Project B is selected, only .runtimeSession runs for B and sidebar updates for A.
+        let planForB = WorkspaceChangeClassifier.planRefresh(
+            batch: combined,
+            selectedProjectPath: projB,
+            selectedTabIsHistory: false
+        )
+        try assertPolicy(planForB.refreshRuntimeSessionOnly, "Selected projB should get refreshRuntimeSessionOnly")
+        try assertPolicy(!planForB.refreshActiveTasks && !planForB.refreshSpecsAndGit, "projA .activeTasks must not reload selected projB details")
+        try assertPolicy(planForB.refreshSidebarProjectPaths == [projA], "Expected only projA sidebar refresh, got \(planForB.refreshSidebarProjectPaths)")
+
+        // When merging a runtime-session-only plan with an active-tasks plan, heavy refresh wins.
+        let runtimePlan = WorkspaceRefreshPlan(refreshRuntimeSessionOnly: true)
+        let activePlan = WorkspaceRefreshPlan(refreshActiveTasks: true, refreshSpecsAndGit: true, refreshSidebarProjectPaths: [projA])
+        let mergedPlan = runtimePlan.merging(activePlan)
+        try assertPolicy(mergedPlan.refreshActiveTasks && mergedPlan.refreshSpecsAndGit, "Merged plan must keep active + specs refresh")
+        try assertPolicy(!mergedPlan.refreshRuntimeSessionOnly, "Merged plan must clear refreshRuntimeSessionOnly when heavy refresh is present")
+        try assertPolicy(mergedPlan.refreshSidebarProjectPaths == [projA], "Merged plan must union sidebar project paths")
+    }
 }
 
 #if canImport(Testing)
@@ -313,5 +361,9 @@ extension TrellisCoreTestRunner {
 
 @Test func projectScannerArchiveCacheHitInvalidationAndEviction() throws {
     try TrellisCoreTestRunner.testProjectScannerArchiveCacheHitInvalidationAndEviction()
+}
+
+@Test func workspacePerProjectScopeIsolationMergingAndDottedTaskDirs() throws {
+    try TrellisCoreTestRunner.testWorkspacePerProjectScopeIsolationMergingAndDottedTaskDirs()
 }
 #endif

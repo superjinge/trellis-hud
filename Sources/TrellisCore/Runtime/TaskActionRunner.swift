@@ -8,10 +8,15 @@ public struct TaskActionRunner: Sendable {
     public static let archiveFlagProfiles: [[String]] = [
         ["--no-commit", "--skip-branch-validation"],
         ["--no-commit"],
-        [],
     ]
 
-    private static let cachedPythonLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private struct CachedPython: Sendable {
+        let path: String
+        let expiresAt: Date
+    }
+
+    private static let pythonCacheTTLSeconds: TimeInterval = 600
+    private static let cachedPythonLock = OSAllocatedUnfairLock<CachedPython?>(initialState: nil)
 
     public init() {}
 
@@ -93,10 +98,12 @@ public struct TaskActionRunner: Sendable {
         output.lowercased().contains("unrecognized arguments")
     }
 
-    /// Resolves and caches a working Python 3 executable once per process.
+    /// Resolves and caches a verified Python 3 executable with a bounded TTL.
+    /// Failed probes are not cached so recovery happens immediately on the next call.
     public static func resolvePythonCommand() -> String {
-        if let cached = cachedPythonLock.withLock({ $0 }) {
-            return cached
+        let now = Date()
+        if let cached = cachedPythonLock.withLock({ $0 }), cached.expiresAt > now {
+            return cached.path
         }
         let env = augmentedEnvironment()
         let candidates = [
@@ -104,16 +111,15 @@ public struct TaskActionRunner: Sendable {
             "/usr/local/bin/python3",
             "/usr/bin/python3",
         ]
-        var resolved = "/usr/bin/python3"
         for path in candidates {
             if SubprocessRunner.probeExecutable(path, arguments: ["--version"], environment: env, timeoutSeconds: 3.0) {
-                resolved = path
-                break
+                let entry = CachedPython(path: path, expiresAt: now.addingTimeInterval(pythonCacheTTLSeconds))
+                cachedPythonLock.withLock { $0 = entry }
+                return path
             }
         }
-        let finalResolved = resolved
-        cachedPythonLock.withLock { $0 = finalResolved }
-        return finalResolved
+        cachedPythonLock.withLock { $0 = nil }
+        return "/usr/bin/python3"
     }
 
     public static func resolveTrellisCLI() -> String? {
@@ -186,6 +192,7 @@ public struct TaskActionRunner: Sendable {
     }
 
     /// Pure fallback orchestrator (async, unit-testable).
+    /// Never drops `--no-commit` so HUD archive actions cannot silently create commits.
     public static func runArchiveWithFallback(
         _ runner: @Sendable ([String]) async -> ActionResult
     ) async -> ActionResult {
@@ -198,8 +205,19 @@ public struct TaskActionRunner: Sendable {
             lastResult = result
             let hasNext = idx + 1 < archiveFlagProfiles.count
             let combined = "\(result.stdout)\n\(result.stderr)\n\(result.message)"
-            if hasNext && isUnrecognizedArgumentsError(combined) {
-                continue
+            if isUnrecognizedArgumentsError(combined) {
+                if hasNext {
+                    continue
+                }
+                return ActionResult(
+                    success: false,
+                    action: .archive,
+                    exitCode: result.exitCode,
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    message: "This workspace's task.py does not support --no-commit; run Trellis Update before archiving from the HUD.",
+                    durationMs: result.durationMs
+                )
             }
             return result
         }

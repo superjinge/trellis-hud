@@ -28,6 +28,7 @@ public enum MemoryReader: Sendable {
 
     private struct CachedAntigravityHeader: Sendable {
         let mtime: Date
+        let fileSize: UInt64
         let header: AntigravityParsedHeader
     }
 
@@ -294,19 +295,19 @@ public enum MemoryReader: Sendable {
         }
     }
 
-    private static func cachedAntigravityHeader(path: String, mtime: Date) -> AntigravityParsedHeader? {
+    private static func cachedAntigravityHeader(path: String, mtime: Date, fileSize: UInt64) -> AntigravityParsedHeader? {
         antigravityHeaderCache.withLock { cache in
-            guard let entry = cache[path], entry.mtime == mtime else { return nil }
+            guard let entry = cache[path], entry.mtime == mtime, entry.fileSize == fileSize else { return nil }
             return entry.header
         }
     }
 
-    private static func storeAntigravityHeader(path: String, mtime: Date, header: AntigravityParsedHeader) {
+    private static func storeAntigravityHeader(path: String, mtime: Date, fileSize: UInt64, header: AntigravityParsedHeader) {
         antigravityHeaderCache.withLock { cache in
             if cache.count >= maxHeaderCacheEntries {
                 cache.removeAll(keepingCapacity: true)
             }
-            cache[path] = CachedAntigravityHeader(mtime: mtime, header: header)
+            cache[path] = CachedAntigravityHeader(mtime: mtime, fileSize: fileSize, header: header)
         }
     }
 
@@ -328,7 +329,7 @@ public enum MemoryReader: Sendable {
         roots.append((home as NSString).appendingPathComponent(".gemini/antigravity-cli/brain"))
         roots.append((home as NSString).appendingPathComponent(".gemini/antigravity-ide/brain"))
 
-        var candidates: [(id: String, path: String, mtime: Date, brainRoot: String)] = []
+        var candidates: [(id: String, path: String, mtime: Date, fileSize: UInt64, brainRoot: String)] = []
         var seenIds = Set<String>()
 
         for root in roots {
@@ -345,11 +346,12 @@ public enum MemoryReader: Sendable {
                 let transcriptURL = convURL
                     .appendingPathComponent(".system_generated/logs/transcript.jsonl", isDirectory: false)
                 guard seenIds.insert(convId).inserted,
-                      let values = try? transcriptURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                      let values = try? transcriptURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
                       values.isRegularFile == true
                 else { continue }
                 let mtime = values.contentModificationDate ?? .distantPast
-                candidates.append((convId, transcriptURL.path, mtime, root))
+                let size = UInt64(max(0, values.fileSize ?? 0))
+                candidates.append((convId, transcriptURL.path, mtime, size, root))
             }
         }
 
@@ -393,7 +395,7 @@ public enum MemoryReader: Sendable {
             parsedBudget += 1
 
             let header: AntigravityParsedHeader
-            if let hit = cachedAntigravityHeader(path: cand.path, mtime: cand.mtime) {
+            if let hit = cachedAntigravityHeader(path: cand.path, mtime: cand.mtime, fileSize: cand.fileSize) {
                 header = hit
             } else {
                 guard let parsed = parseAntigravitySessionHeader(
@@ -405,7 +407,7 @@ public enum MemoryReader: Sendable {
                     continue
                 }
                 header = parsed
-                storeAntigravityHeader(path: cand.path, mtime: cand.mtime, header: header)
+                storeAntigravityHeader(path: cand.path, mtime: cand.mtime, fileSize: cand.fileSize, header: header)
             }
 
             guard header.hasUserInput else { continue }

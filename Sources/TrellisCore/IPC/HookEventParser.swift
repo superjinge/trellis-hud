@@ -175,7 +175,7 @@ public enum HookEventParser {
             for i in 0...(parts.count - 3) {
                 if parts[i] == ".trellis" && parts[i + 1] == "tasks" {
                     let candidate = parts[i + 2]
-                    if !candidate.isEmpty && candidate != "archive" {
+                    if !candidate.isEmpty && candidate != "archive" && candidate != "." && candidate != ".." {
                         return candidate
                     }
                 }
@@ -240,8 +240,8 @@ public enum HookEventParser {
             ?? taskDirFromPayload(project: project, input: inputText)
             ?? extractTaskArg(command: command, toolName: toolName)
             ?? runtimeTaskForSession(project: project, sessionId: sessionId)
-            ?? currentTaskFallback(project: project)
             ?? runtimeTaskForProject(project: project)
+            ?? currentTaskFallback(project: project)
             ?? taskDirFromPayload(project: project, input: normalizedInput)
 
         let timestamp = int64Value(json, keys: ["timestamp"]) ?? now
@@ -553,6 +553,7 @@ public enum HookEventParser {
     }
 
     private static func looksLikeTaskId(_ value: String) -> Bool {
+        guard !value.contains("/"), !value.contains("\\"), !value.contains("..") else { return false }
         let parts = value.split(separator: "-", maxSplits: 1)
         guard parts.count == 2 else { return false }
         let prefix = parts[0]
@@ -614,19 +615,29 @@ public enum HookEventParser {
 
     private static func runtimeTaskForSession(project: String, sessionId: String) -> String? {
         guard !project.isEmpty, !sessionId.isEmpty, sessionId != "unknown-session" else { return nil }
+        let fm = FileManager.default
         let sessionsDir = URL(fileURLWithPath: project).appendingPathComponent(".trellis/.runtime/sessions", isDirectory: true)
-        guard let entries = try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
+        guard let entries = try? fm.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil) else {
             return nil
         }
         for url in entries where url.pathExtension == "json" {
             let stem = url.deletingPathExtension().lastPathComponent
-            guard url.lastPathComponent == sessionId || stem.hasSuffix(sessionId) else { continue }
+            let matchesSession = url.lastPathComponent == sessionId
+                || stem == sessionId
+                || stem.hasSuffix("_\(sessionId)")
+                || stem.hasSuffix("-\(sessionId)")
+            guard matchesSession else { continue }
             guard let data = try? Data(contentsOf: url),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let currentTask = nonEmptyString(obj, keys: ["current_task", "currentTask"]) else {
+                  let currentTask = nonEmptyString(obj, keys: ["current_task", "currentTask"]),
+                  let task = extractTaskDir(from: currentTask) ?? (looksLikeTaskId(currentTask) ? currentTask : nil) else {
                 continue
             }
-            return extractTaskDir(from: currentTask)
+            let taskPath = URL(fileURLWithPath: project).appendingPathComponent(".trellis/tasks/\(task)", isDirectory: true)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: taskPath.path, isDirectory: &isDir), isDir.boolValue {
+                return task
+            }
         }
         return nil
     }
@@ -643,7 +654,7 @@ public enum HookEventParser {
             guard let data = try? Data(contentsOf: url),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let currentTask = nonEmptyString(obj, keys: ["current_task", "currentTask"]),
-                  let task = extractTaskDir(from: currentTask) else {
+                  let task = extractTaskDir(from: currentTask) ?? (looksLikeTaskId(currentTask) ? currentTask : nil) else {
                 continue
             }
             let taskPath = URL(fileURLWithPath: project).appendingPathComponent(".trellis/tasks/\(task)", isDirectory: true)

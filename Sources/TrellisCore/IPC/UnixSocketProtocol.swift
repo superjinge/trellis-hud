@@ -101,7 +101,9 @@ public enum UnixSocketProtocol {
         }
     }
 
-    /// Drains all queued `.json` events in sorted filename order and removes processed files.
+    /// Drains all queued `.json` events in sorted filename order.
+    /// Each file is atomically claimed via rename before reading; transient I/O errors restore
+    /// the original filename instead of dropping events, while permanently corrupt JSON is discarded.
     public static func drainQueue(dir: URL) -> [HookEvent] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
@@ -117,11 +119,34 @@ public enum UnixSocketProtocol {
 
         var events: [HookEvent] = []
         for fileURL in jsonFiles {
-            if let text = try? String(contentsOf: fileURL, encoding: .utf8),
-               let event = try? decodeEvent(text) {
-                events.append(event)
+            let processingURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).processing", isDirectory: false)
+            // Atomically claim the file so concurrent drainers never double-deliver or unlink another reader's file.
+            guard Darwin.rename(fileURL.path, processingURL.path) == 0 else {
+                continue
             }
-            try? fm.removeItem(at: fileURL)
+
+            let rawData: Data
+            do {
+                rawData = try Data(contentsOf: processingURL)
+            } catch {
+                // Transient I/O failure: restore the original file rather than losing the event.
+                _ = Darwin.rename(processingURL.path, fileURL.path)
+                continue
+            }
+
+            do {
+                guard let text = String(data: rawData, encoding: .utf8) else {
+                    throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid UTF-8 inbox payload"))
+                }
+                let event = try decodeEvent(text)
+                events.append(event)
+                try? fm.removeItem(at: processingURL)
+            } catch is DecodingError {
+                // Permanently malformed JSON or invalid UTF-8: remove to avoid an infinite poison-pill loop.
+                try? fm.removeItem(at: processingURL)
+            } catch {
+                _ = Darwin.rename(processingURL.path, fileURL.path)
+            }
         }
         return events
     }

@@ -175,29 +175,25 @@ enum MermaidRenderError: LocalizedError {
 final class MermaidRenderService {
     static let shared = MermaidRenderService()
 
-    private struct Job {
-        var key: String
-        var source: String
-        var theme: String
+    private struct Waiter {
+        let id: String
+        let continuation: CheckedContinuation<NSImage, Error>
     }
 
     private static let maxDimensionPoints: CGFloat = 4096
     private static let maxSnapshotPixels: Double = 16_000_000
     private static let idleTeardownSeconds: Int = 300
+    private static let stepTimeoutSeconds: Int = 12
+    private static let settleMilliseconds: Int = 120
 
+    private var state = RendererState()
     private var window: NSWindow?
     private var webView: WKWebView?
-    private var booted = false
-    private var bootContinuation: CheckedContinuation<Void, Error>?
-    private var bootTimeout: Task<Void, Never>?
-    private var queue: [Job] = []
-    private var inflight: [String: [CheckedContinuation<NSImage, Error>]] = [:]
-    private var busy = false
-    private var renderToken = 0
-    private var sizeContinuation: CheckedContinuation<CGSize, Error>?
-    private var sizeTimeout: Task<Void, Never>?
-    private var snapshotContinuation: CheckedContinuation<NSImage, Error>?
-    private var snapshotTimeout: Task<Void, Never>?
+    private var inflight: [String: [Waiter]] = [:]
+    private var jobMetaByKey: [String: (source: String, theme: String)] = [:]
+    private var pendingImages: [Int: NSImage] = [:]
+    private var timeoutTasks: [Int: Task<Void, Never>] = [:]
+    private var settleTasks: [Int: Task<Void, Never>] = [:]
     private var idleTeardownTask: Task<Void, Never>?
 
     private init() {}
@@ -207,91 +203,199 @@ final class MermaidRenderService {
         if let cached = MermaidDiagramCache.image(source: source, theme: themeName) {
             return cached
         }
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
         let key = MermaidDiagramCache.key(source: source, theme: themeName)
-        return try await withCheckedThrowingContinuation { continuation in
-            var waiters = inflight[key] ?? []
-            let isFirst = waiters.isEmpty
-            waiters.append(continuation)
-            inflight[key] = waiters
-            if isFirst {
-                queue.append(Job(key: key, source: source, theme: themeName))
-                pump()
+        let waiterId = UUID().uuidString
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.idleTeardownTask?.cancel()
+                self.idleTeardownTask = nil
+                var waiters = self.inflight[key] ?? []
+                let isFirst = waiters.isEmpty
+                waiters.append(Waiter(id: waiterId, continuation: continuation))
+                self.inflight[key] = waiters
+                if isFirst {
+                    self.jobMetaByKey[key] = (source: source, theme: themeName)
+                }
+                self.dispatch(.enqueue(key: key, source: source, theme: themeName))
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.cancelWaiter(key: key, waiterId: waiterId)
             }
         }
     }
 
-    private func pump() {
-        guard !busy else { return }
-        guard !queue.isEmpty else {
-            scheduleIdleTeardown()
+    private func cancelWaiter(key: String, waiterId: String) {
+        guard var waiters = inflight[key],
+              let idx = waiters.firstIndex(where: { $0.id == waiterId }) else {
             return
         }
-        idleTeardownTask?.cancel()
-        idleTeardownTask = nil
-        busy = true
-        let job = queue.removeFirst()
-        Task { @MainActor in
-            defer {
-                self.busy = false
-                self.pump()
-            }
-            do {
-                try await self.ensureBooted()
-                let image = try await self.draw(source: job.source, theme: job.theme)
-                MermaidDiagramCache.store(image, source: job.source, theme: job.theme)
-                self.finish(key: job.key, result: .success(image))
-            } catch {
-                self.finish(key: job.key, result: .failure(error))
-            }
+        let waiter = waiters.remove(at: idx)
+        if waiters.isEmpty {
+            inflight.removeValue(forKey: key)
+        } else {
+            inflight[key] = waiters
+        }
+        waiter.continuation.resume(throwing: CancellationError())
+        dispatch(.cancelWaiter(key: key, waiterId: waiterId))
+    }
+
+    private func dispatch(_ event: RendererEvent) {
+        let effects = MermaidRenderMachine.reduce(state: &state, event: event)
+        for effect in effects {
+            execute(effect)
         }
     }
 
-    private func scheduleIdleTeardown() {
-        guard webView != nil else { return }
-        idleTeardownTask?.cancel()
-        idleTeardownTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(Self.idleTeardownSeconds))
-            guard !Task.isCancelled, !self.busy, self.queue.isEmpty else { return }
-            self.destroyWindow()
+    private func execute(_ effect: RendererEffect) {
+        switch effect {
+        case .loadScript:
+            Task { @MainActor in
+                let html = await Task.detached(priority: .userInitiated) { () -> String? in
+                    guard let script = MermaidEngine.scriptSource() else { return nil }
+                    return MermaidPage.persistentHTML(script: script)
+                }.value
+                if let html {
+                    self.dispatch(.scriptLoaded(html: html))
+                } else {
+                    self.dispatch(.scriptMissing)
+                }
+            }
+
+        case .openWebView(let html):
+            openWindow(html: html)
+
+        case .evaluateJS(let token, let source, let theme):
+            guard let webView else {
+                dispatch(.processTerminated)
+                return
+            }
+            applyChrome(theme: theme)
+            let code = MermaidPage.jsonLiteral(source)
+            let js = "window.trellisRender(\(code), \"\(theme)\", \(token))"
+            webView.evaluateJavaScript(js) { _, error in
+                guard let error else { return }
+                Task { @MainActor in
+                    self.dispatch(.jsEvaluateFailed(token: token, message: error.localizedDescription))
+                }
+            }
+
+        case .scheduleSettle(let token, let size):
+            let pointSize = clampedPointSize(for: size)
+            let theme = state.phase.activeKey.flatMap { jobMetaByKey[$0]?.theme } ?? "default"
+            window?.setContentSize(pointSize)
+            webView?.frame = NSRect(origin: .zero, size: pointSize)
+            applyChrome(theme: theme)
+            window?.displayIfNeeded()
+            settleTasks.removeValue(forKey: token)?.cancel()
+            settleTasks[token] = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(Self.settleMilliseconds))
+                guard !Task.isCancelled else { return }
+                self.settleTasks.removeValue(forKey: token)
+                self.dispatch(.settleElapsed(token: token))
+            }
+
+        case .takeSnapshot(let token, let size):
+            guard let webView else {
+                dispatch(.processTerminated)
+                return
+            }
+            let pointSize = clampedPointSize(for: size)
+            let area = max(1.0, Double(pointSize.width) * Double(pointSize.height))
+            let scale = min(2.0, sqrt(Self.maxSnapshotPixels / area))
+            let snapshotPixelWidth = max(24.0, (Double(pointSize.width) * scale).rounded())
+
+            let config = WKSnapshotConfiguration()
+            config.rect = NSRect(origin: .zero, size: pointSize)
+            config.snapshotWidth = NSNumber(value: snapshotPixelWidth)
+            webView.takeSnapshot(with: config) { image, error in
+                Task { @MainActor in
+                    guard case .snapshotting(let activeToken, _, _) = self.state.phase,
+                          activeToken == token else {
+                        return
+                    }
+                    if let image, image.size.width > 20, image.size.height > 20 {
+                        image.size = pointSize
+                        self.pendingImages[token] = image
+                        self.dispatch(.snapshotReady(token: token))
+                    } else {
+                        self.dispatch(
+                            .snapshotFailed(token: token, message: error?.localizedDescription ?? "snapshot failed")
+                        )
+                    }
+                }
+            }
+
+        case .armTimeout(let token, _):
+            timeoutTasks.removeValue(forKey: token)?.cancel()
+            timeoutTasks[token] = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(Self.stepTimeoutSeconds))
+                guard !Task.isCancelled else { return }
+                self.timeoutTasks.removeValue(forKey: token)
+                self.dispatch(.timedOut(token: token))
+            }
+
+        case .cancelTimeout(let token):
+            timeoutTasks.removeValue(forKey: token)?.cancel()
+            settleTasks.removeValue(forKey: token)?.cancel()
+
+        case .scheduleIdleTeardown:
+            guard webView != nil else { return }
+            idleTeardownTask?.cancel()
+            idleTeardownTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(Self.idleTeardownSeconds))
+                guard !Task.isCancelled else { return }
+                self.idleTeardownTask = nil
+                self.dispatch(.idleTeardownFired)
+            }
+
+        case .destroyWebView:
+            destroyWindow()
+
+        case .resolveJob(let key, let token):
+            let image = pendingImages.removeValue(forKey: token)
+            let meta = jobMetaByKey.removeValue(forKey: key)
+            if let image {
+                if let meta {
+                    MermaidDiagramCache.store(image, source: meta.source, theme: meta.theme)
+                }
+                finish(key: key, result: .success(image))
+            } else {
+                finish(key: key, result: .failure(MermaidRenderError.failed("snapshot missing")))
+            }
+
+        case .failJob(let key, let message):
+            jobMetaByKey.removeValue(forKey: key)
+            let error: Error
+            switch message {
+            case "engine missing":
+                error = MermaidRenderError.engineMissing
+            case "timed out":
+                error = MermaidRenderError.timedOut
+            case "render cancelled":
+                error = CancellationError()
+            default:
+                error = MermaidRenderError.failed(message)
+            }
+            finish(key: key, result: .failure(error))
         }
+    }
+
+    private func clampedPointSize(for size: CGSize) -> NSSize {
+        let clampedWidth = min(max(24, size.width + 8), Self.maxDimensionPoints)
+        let clampedHeight = min(max(24, size.height + 8), Self.maxDimensionPoints)
+        return NSSize(width: clampedWidth, height: clampedHeight)
     }
 
     private func finish(key: String, result: Result<NSImage, Error>) {
         let waiters = inflight.removeValue(forKey: key) ?? []
         for waiter in waiters {
-            waiter.resume(with: result)
-        }
-    }
-
-    private func ensureBooted() async throws {
-        if booted { return }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            if self.booted {
-                continuation.resume()
-                return
-            }
-            self.bootContinuation = continuation
-            if self.webView == nil {
-                self.startWindow()
-            }
-            self.armBootTimeout()
-        }
-    }
-
-    private func startWindow() {
-        Task { @MainActor in
-            let html = await Task.detached(priority: .userInitiated) { () -> String? in
-                guard let script = MermaidEngine.scriptSource() else { return nil }
-                return MermaidPage.persistentHTML(script: script)
-            }.value
-            guard let html else {
-                self.failBoot(MermaidRenderError.engineMissing)
-                return
-            }
-            guard self.webView == nil, self.bootContinuation != nil else { return }
-            self.openWindow(html: html)
+            waiter.continuation.resume(with: result)
         }
     }
 
@@ -324,151 +428,8 @@ final class MermaidRenderService {
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    private func armBootTimeout() {
-        bootTimeout?.cancel()
-        bootTimeout = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(12))
-            guard !Task.isCancelled, !self.booted else { return }
-            self.failBoot(MermaidRenderError.timedOut)
-        }
-    }
-
-    private func failBoot(_ error: Error) {
-        bootTimeout?.cancel()
-        bootTimeout = nil
-        booted = false
-        let continuation = bootContinuation
-        bootContinuation = nil
-        destroyWindow()
-        continuation?.resume(throwing: error)
-    }
-
-    private func succeedBoot() {
-        guard !booted else { return }
-        booted = true
-        bootTimeout?.cancel()
-        bootTimeout = nil
-        bootContinuation?.resume()
-        bootContinuation = nil
-    }
-
-    private func draw(source: String, theme: String) async throws -> NSImage {
-        renderToken += 1
-        let token = renderToken
-        applyChrome(theme: theme)
-        let size = try await waitForDiagram(source: source, theme: theme, token: token)
-        guard renderToken == token else { throw MermaidRenderError.failed("render cancelled") }
-        let clampedWidth = min(max(24, size.width + 8), Self.maxDimensionPoints)
-        let clampedHeight = min(max(24, size.height + 8), Self.maxDimensionPoints)
-        let pointSize = NSSize(width: clampedWidth, height: clampedHeight)
-        window?.setContentSize(pointSize)
-        webView?.frame = NSRect(origin: .zero, size: pointSize)
-        applyChrome(theme: theme)
-        window?.displayIfNeeded()
-        try await Task.sleep(for: .milliseconds(120))
-        guard renderToken == token, let webView else { throw MermaidRenderError.failed("renderer closed") }
-        let image = try await snapshot(webView: webView, pointSize: pointSize)
-        image.size = pointSize
-        return image
-    }
-
-    private func waitForDiagram(source: String, theme: String, token: Int) async throws -> CGSize {
-        let code = MermaidPage.jsonLiteral(source)
-        let js = "window.trellisRender(\(code), \"\(theme)\", \(token))"
-        return try await withCheckedThrowingContinuation { continuation in
-            self.sizeContinuation = continuation
-            self.sizeTimeout?.cancel()
-            self.sizeTimeout = Task { @MainActor in
-                try? await Task.sleep(for: .seconds(12))
-                guard !Task.isCancelled else { return }
-                self.failSize(MermaidRenderError.timedOut, invalidatePage: true)
-            }
-            self.webView?.evaluateJavaScript(js) { _, error in
-                guard let error else { return }
-                Task { @MainActor in
-                    self.failSize(MermaidRenderError.failed(error.localizedDescription), invalidatePage: false)
-                }
-            }
-        }
-    }
-
-    private func failSize(_ error: Error, invalidatePage: Bool) {
-        guard sizeContinuation != nil else { return }
-        sizeTimeout?.cancel()
-        sizeTimeout = nil
-        renderToken += 1
-        let continuation = sizeContinuation
-        sizeContinuation = nil
-        if invalidatePage {
-            destroyWindow()
-        }
-        continuation?.resume(throwing: error)
-    }
-
-    private func succeedSize(_ size: CGSize) {
-        sizeTimeout?.cancel()
-        sizeTimeout = nil
-        let continuation = sizeContinuation
-        sizeContinuation = nil
-        continuation?.resume(returning: size)
-    }
-
-    private func snapshot(webView: WKWebView, pointSize: NSSize) async throws -> NSImage {
-        let area = max(1.0, Double(pointSize.width) * Double(pointSize.height))
-        let scale = min(2.0, sqrt(Self.maxSnapshotPixels / area))
-        let snapshotPixelWidth = max(24.0, (Double(pointSize.width) * scale).rounded())
-
-        return try await withCheckedThrowingContinuation { continuation in
-            self.snapshotContinuation = continuation
-            self.snapshotTimeout?.cancel()
-            self.snapshotTimeout = Task { @MainActor in
-                try? await Task.sleep(for: .seconds(12))
-                guard !Task.isCancelled else { return }
-                self.finishSnapshot(.failure(MermaidRenderError.timedOut), invalidatePage: true)
-            }
-
-            let config = WKSnapshotConfiguration()
-            config.rect = NSRect(origin: .zero, size: pointSize)
-            config.snapshotWidth = NSNumber(value: snapshotPixelWidth)
-            webView.takeSnapshot(with: config) { image, error in
-                Task { @MainActor in
-                    if let image, image.size.width > 20, image.size.height > 20 {
-                        self.finishSnapshot(.success(image), invalidatePage: false)
-                    } else {
-                        self.finishSnapshot(
-                            .failure(MermaidRenderError.failed(error?.localizedDescription ?? "snapshot failed")),
-                            invalidatePage: false
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private func finishSnapshot(_ result: Result<NSImage, Error>, invalidatePage: Bool) {
-        guard let continuation = snapshotContinuation else { return }
-        snapshotContinuation = nil
-        snapshotTimeout?.cancel()
-        snapshotTimeout = nil
-        if invalidatePage {
-            renderToken += 1
-            destroyWindow()
-        }
-        continuation.resume(with: result)
-    }
-
     fileprivate func handleWebContentProcessTerminated() {
-        renderToken += 1
-        let error = MermaidRenderError.failed("renderer process terminated")
-        if snapshotContinuation != nil {
-            finishSnapshot(.failure(error), invalidatePage: true)
-        } else if sizeContinuation != nil {
-            failSize(error, invalidatePage: true)
-        } else if bootContinuation != nil {
-            failBoot(error)
-        } else {
-            destroyWindow()
-        }
+        dispatch(.processTerminated)
     }
 
     private func applyChrome(theme: String) {
@@ -482,25 +443,23 @@ final class MermaidRenderService {
     fileprivate func handle(_ body: Any) {
         guard let payload = body as? [String: Any] else { return }
         let type = payload["type"] as? String ?? ""
+        let token = Int(Self.number(payload["token"]))
+        let activeToken = state.phase.activeToken ?? 0
         let signal = MermaidRenderSignalParser.parse(
             type: type,
             width: Self.number(payload["width"]),
             height: Self.number(payload["height"]),
             message: payload["message"] as? String ?? "",
-            token: Int(Self.number(payload["token"])),
-            activeToken: renderToken
+            token: token,
+            activeToken: activeToken
         )
         switch signal {
         case .ready:
-            succeedBoot()
+            dispatch(.webViewReady(token: token))
         case .diagram(let width, let height):
-            succeedSize(CGSize(width: width, height: height))
+            dispatch(.jsSize(token: token, size: CGSize(width: width, height: height)))
         case .failed(let message):
-            if sizeContinuation != nil {
-                failSize(MermaidRenderError.failed(message), invalidatePage: false)
-            } else if bootContinuation != nil || !booted {
-                failBoot(MermaidRenderError.failed(message))
-            }
+            dispatch(.jsError(token: token, message: message))
         case .ignore:
             break
         }
@@ -509,12 +468,11 @@ final class MermaidRenderService {
     private func destroyWindow() {
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
-        bootTimeout?.cancel()
-        bootTimeout = nil
-        sizeTimeout?.cancel()
-        sizeTimeout = nil
-        snapshotTimeout?.cancel()
-        snapshotTimeout = nil
+        for task in timeoutTasks.values { task.cancel() }
+        timeoutTasks.removeAll()
+        for task in settleTasks.values { task.cancel() }
+        settleTasks.removeAll()
+        pendingImages.removeAll()
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "trellis")
@@ -522,7 +480,6 @@ final class MermaidRenderService {
         window?.close()
         webView = nil
         window = nil
-        booted = false
         if MessageBridge.shared.owner === self {
             MessageBridge.shared.owner = nil
         }
@@ -572,7 +529,6 @@ struct MermaidDiagramView: View {
     let isChinese: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var diagram: NSImage?
     @State private var columnWidth: CGFloat = 0
     /// 1 means “fit the reading column”. Larger values zoom in from that fit.
     @State private var zoom: Double = 1
@@ -584,8 +540,19 @@ struct MermaidDiagramView: View {
 
     private enum Phase: Equatable {
         case loading
-        case ready
+        case ready(NSImage)
         case failed(String)
+    }
+
+    private var readyImage: NSImage? {
+        if case .ready(let image) = phase {
+            return image
+        }
+        return nil
+    }
+
+    private var isReady: Bool {
+        readyImage != nil
     }
 
     private var themeName: String {
@@ -621,13 +588,10 @@ struct MermaidDiagramView: View {
 
     private func loadDiagram() async {
         if let cached = MermaidDiagramCache.image(source: source, theme: themeName) {
-            diagram = cached
-            phase = .ready
+            phase = .ready(cached)
             return
         }
-        if diagram == nil {
-            phase = .loading
-        }
+        phase = .loading
         zoom = 1
         guard MermaidEngine.hasScript() else {
             phase = .failed(isChinese
@@ -638,8 +602,9 @@ struct MermaidDiagramView: View {
         do {
             let image = try await MermaidRenderService.shared.render(source: source, theme: themeName)
             guard !Task.isCancelled else { return }
-            diagram = image
-            phase = .ready
+            phase = .ready(image)
+        } catch is CancellationError {
+            return
         } catch {
             guard !Task.isCancelled else { return }
             phase = .failed(failureText(error.localizedDescription))
@@ -671,7 +636,7 @@ struct MermaidDiagramView: View {
 
     @ViewBuilder
     private var diagramContent: some View {
-        if let diagram {
+        if let diagram = readyImage {
             diagramBody(diagram)
         } else {
             ProgressView()
@@ -752,7 +717,7 @@ struct MermaidDiagramView: View {
         if abs(zoom - 1) < 0.02 {
             return isChinese ? "适应" : "Fit"
         }
-        let basis = diagram.map { Double(fitScale(for: $0)) } ?? 1
+        let basis = readyImage.map { Double(fitScale(for: $0)) } ?? 1
         return "\(Int((basis * zoom * 100).rounded()))%"
     }
 
@@ -761,7 +726,7 @@ struct MermaidDiagramView: View {
             zoomButton(
                 systemImage: "minus.magnifyingglass",
                 help: isChinese ? "缩小" : "Zoom out",
-                disabled: phase != .ready || zoom <= 1.01
+                disabled: !isReady || zoom <= 1.01
             ) {
                 zoomOut()
             }
@@ -770,16 +735,16 @@ struct MermaidDiagramView: View {
             } label: {
                 Text(zoomLabel)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.primary.opacity(phase == .ready ? 0.8 : 0.35))
+                    .foregroundStyle(.primary.opacity(isReady ? 0.8 : 0.35))
                     .frame(minWidth: 36)
             }
             .buttonStyle(.plain)
-            .disabled(phase != .ready)
+            .disabled(!isReady)
             .help(isChinese ? "适应阅读宽度" : "Fit to the reading width")
             zoomButton(
                 systemImage: "plus.magnifyingglass",
                 help: isChinese ? "放大" : "Zoom in",
-                disabled: phase != .ready || zoom >= 2.99
+                disabled: !isReady || zoom >= 2.99
             ) {
                 zoomIn()
             }

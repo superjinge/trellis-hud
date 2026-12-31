@@ -1,11 +1,23 @@
 import Darwin
 import Foundation
+import os
 import TrellisCore
 
 /// POSIX `AF_UNIX` stream socket server + event-driven inbox fallback watcher.
 /// Delegates FNV-1a socket hashing, `0600` owner-only permissions, NDJSON decoding, and inbox draining
 /// directly to `TrellisCore.ConfigStore` & `TrellisCore.UnixSocketProtocol`.
 public final class HUDUnixSocketServer: @unchecked Sendable {
+    private enum ServerLifecycle {
+        case stopped
+        case running
+    }
+
+    private struct WatchedInbox {
+        let url: URL
+        let source: DispatchSourceFileSystemObject
+        let fd: Int32
+    }
+
     private static let maxClientPayloadBytes = 2 * 1024 * 1024 // 2 MiB safety cap
 
     private let queue = DispatchQueue(label: "com.superjinge.trellis-hud.ipc.accept", qos: .userInitiated)
@@ -18,11 +30,12 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
     private let socketPaths: [String]
     private let inboxDirs: [URL]
     private let onEvents: @Sendable ([HookEvent]) -> Void
+    private let stoppedFlag = OSAllocatedUnfairLock(initialState: true)
 
-    private var serverSockets: [Int32] = []
+    private var lifecycle: ServerLifecycle = .stopped
     private var acceptSources: [DispatchSourceRead] = []
-    private var inboxWatchSources: [DispatchSourceFileSystemObject] = []
-    private var inboxWatchFDs: [Int32] = []
+    private var boundSocketPaths: Set<String> = []
+    private var inboxWatchers: [String: WatchedInbox] = [:]
     private var fallbackTimer: DispatchSourceTimer?
 
     public init(
@@ -42,6 +55,7 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
 
     /// Computes both `Application Support/trellis-card` (canonical macOS `ConfigStore`) and `~/.config/trellis-card`
     /// socket paths via `TrellisCore.ConfigStore.socketPath(for:)` so legacy & new hooks both deliver cleanly.
+    /// Also includes resolved-symlink variants when they differ from raw paths (preserving wire compatibility).
     public static func defaultSocketPaths() -> [String] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let candidates = [
@@ -50,10 +64,19 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
             home.appendingPathComponent(".config/trellis-card").path,
         ]
         var result: [String] = []
+        var seen = Set<String>()
         for dir in candidates {
-            let sock = ConfigStore.socketPath(for: dir)
-            if !result.contains(sock) {
-                result.append(sock)
+            let rawSock = ConfigStore.socketPath(for: dir)
+            if seen.insert(rawSock).inserted {
+                result.append(rawSock)
+            }
+            let rawTrimmed = dir.hasSuffix("/") && dir.count > 1 ? String(dir.dropLast()) : dir
+            let resolvedDir = ConfigStore.normalizePath(dir)
+            if resolvedDir != rawTrimmed {
+                let resolvedSock = ConfigStore.socketPath(for: resolvedDir)
+                if seen.insert(resolvedSock).inserted {
+                    result.append(resolvedSock)
+                }
             }
         }
         return result
@@ -67,8 +90,9 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
             home.appendingPathComponent(".config/trellis-card/inbox", isDirectory: true),
         ]
         var unique: [URL] = []
-        for u in urls where !unique.contains(where: { $0.path == u.path }) {
-            unique.append(u)
+        var seen = Set<String>()
+        for url in urls where seen.insert(ConfigStore.normalizePath(url.path)).inserted {
+            unique.append(url)
         }
         return unique
     }
@@ -77,6 +101,8 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopLocked()
+            self.lifecycle = .running
+            self.stoppedFlag.withLock { $0 = false }
             for path in self.socketPaths {
                 self.bindSocketLocked(at: path)
             }
@@ -87,6 +113,7 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
 
     /// Safe to invoke from any queue, including `deinit` running on `self.queue` (avoids `queue.sync` deadlock).
     public func stop() {
+        stoppedFlag.withLock { $0 = true }
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             stopLocked()
         } else {
@@ -97,31 +124,27 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
     }
 
     private func stopLocked() {
+        lifecycle = .stopped
+        stoppedFlag.withLock { $0 = true }
+
         fallbackTimer?.cancel()
         fallbackTimer = nil
 
-        for source in inboxWatchSources {
-            source.cancel()
+        // Every FD is closed exclusively inside its DispatchSource cancel handler to prevent FD-reuse UB.
+        for watcher in inboxWatchers.values {
+            watcher.source.cancel()
         }
-        inboxWatchSources.removeAll()
-        for fd in inboxWatchFDs {
-            Darwin.close(fd)
-        }
-        inboxWatchFDs.removeAll()
+        inboxWatchers.removeAll()
 
         for source in acceptSources {
             source.cancel()
         }
         acceptSources.removeAll()
 
-        for fd in serverSockets {
-            Darwin.close(fd)
-        }
-        serverSockets.removeAll()
-
-        for path in socketPaths {
+        for path in boundSocketPaths {
             unlink(path)
         }
+        boundSocketPaths.removeAll()
     }
 
     private func bindSocketLocked(at path: String) {
@@ -165,19 +188,23 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
 
         // Restrict socket permissions strictly to the current user (0600)
         UnixSocketProtocol.setOwnerOnlyPermissions(socketPath: path)
+        boundSocketPaths.insert(path)
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in
             self?.acceptPendingConnectionsLocked(serverFD: fd)
         }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
         source.resume()
 
-        serverSockets.append(fd)
         acceptSources.append(source)
     }
 
     private func acceptPendingConnectionsLocked(serverFD: Int32) {
-        while true {
+        guard lifecycle == .running else { return }
+        while lifecycle == .running {
             var clientAddr = sockaddr_un()
             var len = socklen_t(MemoryLayout<sockaddr_un>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
@@ -189,35 +216,45 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
                 break
             }
             let deliver = onEvents
+            let stopped = stoppedFlag
             clientReadQueue.async {
-                Self.readClientPayload(fd: clientFD, onEvents: deliver)
+                Self.readClientPayload(fd: clientFD, stoppedFlag: stopped, onEvents: deliver)
             }
         }
     }
 
     private static func readClientPayload(
         fd: Int32,
+        stoppedFlag: OSAllocatedUnfairLock<Bool>,
         onEvents: @escaping @Sendable ([HookEvent]) -> Void
     ) {
         defer { Darwin.close(fd) }
+        guard !stoppedFlag.withLock({ $0 }) else { return }
+
         var timeout = timeval(tv_sec: 1, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
+        while !stoppedFlag.withLock({ $0 }) {
             let count = Darwin.read(fd, &buffer, buffer.count)
             if count > 0 {
                 let remaining = maxClientPayloadBytes - data.count
                 if remaining <= 0 { break }
                 data.append(contentsOf: buffer[0..<min(count, remaining)])
                 if data.count >= maxClientPayloadBytes { break }
+            } else if count < 0 && errno == EINTR {
+                continue
             } else {
                 break
             }
         }
 
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+        guard !stoppedFlag.withLock({ $0 }),
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty else {
+            return
+        }
         var events: [HookEvent] = []
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -226,58 +263,83 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
                 events.append(event)
             }
         }
-        if !events.isEmpty {
-            onEvents(events)
-        }
+        guard !events.isEmpty, !stoppedFlag.withLock({ $0 }) else { return }
+        onEvents(events)
     }
 
     private func startInboxWatchersLocked() {
-        for dir in inboxDirs {
-            attachVnodeWatcherLocked(for: dir)
-        }
-        // Low-power 3-second fallback handles inboxes created after startup (replaces 250ms busy polling).
+        reattachMissingVnodeWatchersLocked()
+        // Low-power 3-second fallback handles inboxes created after startup without disturbing healthy watchers.
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, self.lifecycle == .running else { return }
             self.drainInboxesLocked()
-            if self.inboxWatchSources.count < self.inboxDirs.count {
-                self.reattachMissingVnodeWatchersLocked()
-            }
+            self.reattachMissingVnodeWatchersLocked()
         }
         timer.resume()
         fallbackTimer = timer
     }
 
-    private func attachVnodeWatcherLocked(for dir: URL) {
+    private func attachVnodeWatcherLocked(for dir: URL, key: String) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
         let fd = Darwin.open(dir.path, O_EVTONLY)
         guard fd >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
-            eventMask: [.write, .extend, .rename],
+            eventMask: [.write, .extend, .rename, .delete],
             queue: queue
         )
-        source.setEventHandler { [weak self] in
-            self?.drainInboxesLocked()
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, self.lifecycle == .running else { return }
+            let flags = source?.data ?? []
+            if flags.contains(.delete) || flags.contains(.rename) {
+                var watchedStat = stat()
+                var pathStat = stat()
+                let probeFD = Darwin.open(dir.path, O_EVTONLY)
+                defer {
+                    if probeFD >= 0 {
+                        Darwin.close(probeFD)
+                    }
+                }
+                let sameInode = probeFD >= 0
+                    && Darwin.fstat(fd, &watchedStat) == 0
+                    && Darwin.fstat(probeFD, &pathStat) == 0
+                    && (pathStat.st_mode & S_IFMT) == S_IFDIR
+                    && watchedStat.st_dev == pathStat.st_dev
+                    && watchedStat.st_ino == pathStat.st_ino
+                if !sameInode {
+                    if let removed = self.inboxWatchers.removeValue(forKey: key) {
+                        removed.source.cancel()
+                    }
+                    self.reattachMissingVnodeWatchersLocked()
+                    self.drainInboxesLocked()
+                    return
+                }
+            }
+            self.drainInboxesLocked()
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
         }
         source.resume()
-        inboxWatchFDs.append(fd)
-        inboxWatchSources.append(source)
+        inboxWatchers[key] = WatchedInbox(url: dir, source: source, fd: fd)
     }
 
     private func reattachMissingVnodeWatchersLocked() {
-        let existingCount = inboxWatchSources.count
-        guard existingCount < inboxDirs.count else { return }
-        for source in inboxWatchSources { source.cancel() }
-        inboxWatchSources.removeAll()
-        for fd in inboxWatchFDs { Darwin.close(fd) }
-        inboxWatchFDs.removeAll()
+        guard lifecycle == .running else { return }
         for dir in inboxDirs {
-            attachVnodeWatcherLocked(for: dir)
+            let key = ConfigStore.normalizePath(dir.path)
+            guard inboxWatchers[key] == nil else { continue }
+            attachVnodeWatcherLocked(for: dir, key: key)
         }
     }
 
     private func drainInboxesLocked() {
+        guard lifecycle == .running else { return }
         var collected: [HookEvent] = []
         for dir in inboxDirs {
             let events = UnixSocketProtocol.drainQueue(dir: dir)
@@ -285,8 +347,7 @@ public final class HUDUnixSocketServer: @unchecked Sendable {
                 collected.append(contentsOf: events)
             }
         }
-        if !collected.isEmpty {
-            onEvents(collected)
-        }
+        guard !collected.isEmpty, lifecycle == .running, !stoppedFlag.withLock({ $0 }) else { return }
+        onEvents(collected)
     }
 }

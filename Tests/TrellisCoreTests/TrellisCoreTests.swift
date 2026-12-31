@@ -1498,12 +1498,22 @@ public enum TrellisCoreTestRunner {
         try testStartCommitSharedBranchChecklistAndSelectionPolicy()
         try testWorkspaceChangeClassifierScopesAndBatchMerging()
         try testWorkspaceRefreshPlanRoutingSelectedAndOtherProjects()
+        try testWorkspacePerProjectScopeIsolationMergingAndDottedTaskDirs()
         try testProjectScannerArchiveCacheHitInvalidationAndEviction()
+        try testMermaidRenderMachineIgnoresStaleTokensAndStrayReady()
+        try testMermaidRenderMachineCancellationAndImmediateFailures()
+        try testMermaidRenderMachineScriptMissingAndProcessTermination()
+        try testMermaidRenderMachineProcessTerminationResetsToColdAndReboots()
+        try testSessionRegistryStaleGraceWindowAndSameSecondOrdering()
+        try testFocusEngineHoldClockAntiPingPongAndNoSplitBrain()
+        try testSpecBudgetsInlineCommentsConfigStoreAndArchiveSafety()
+        try testTaskActionRunnerRejectsArchiveWithoutNoCommitSupport()
         try testGoldenFixturesStayInSyncWithSiblingTrellisRepo()
         try testGoldenTaskHierarchyContract()
         try testGoldenWorktreeRootsContract()
         try testGoldenHookEventsContract()
         try testGoldenWorkflowSelectionAndUTF8Contract()
+        try testGoldenSessionLifecycleContract()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {

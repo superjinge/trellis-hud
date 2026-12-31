@@ -26,25 +26,23 @@ public enum FocusEngine {
     }
 
     public static func deriveTaskStatus(task: TaskSnapshot, session: AgentSessionState?) -> RuntimeStatus {
-        if task.isDone {
-            return .done
-        }
+        let recordStatus = task.record.status.lowercased()
         if let session {
             if session.status == .waitingPermission || session.status == .waitingQuestion {
                 return session.status
             }
-            if task.record.status == "failed" || session.status == .failed {
-                return .failed
-            }
-            if session.status == .working {
-                return .working
-            }
-            if session.status == .done || session.status == .stale {
+            if session.status == .working || session.status == .failed {
                 return session.status
             }
         }
-        if task.record.status == "failed" {
+        if task.isDone {
+            return .done
+        }
+        if recordStatus == "failed" {
             return .failed
+        }
+        if let session, session.status == .done || session.status == .stale {
+            return session.status
         }
         return .idle
     }
@@ -57,7 +55,7 @@ public enum FocusEngine {
         case .working: base = 500
         case .done: base = 300
         case .stale: base = 100
-        case .idle: base = task.record.status == "in_progress" ? 120 : 40
+        case .idle: base = task.record.status.lowercased() == "in_progress" ? 120 : 40
         }
         let actionBonus = (session?.lastAction != nil) ? 150 : 0
         let warningBonus = (task.phaseWarning != nil) ? 50 : 0
@@ -68,7 +66,8 @@ public enum FocusEngine {
     public static func shouldHoldFocus(
         current: TaskCandidate,
         candidate: TaskCandidate,
-        now: Date
+        now: Date,
+        focusAcquiredAt: Date? = nil
     ) -> Bool {
         if current.task.id == candidate.task.id {
             return true
@@ -77,7 +76,8 @@ public enum FocusEngine {
         if candidate.status.isAttentionRequired && !current.status.isAttentionRequired {
             return false
         }
-        let age = max(0, now.timeIntervalSince(current.lastChangedAt))
+        let referenceTime = focusAcquiredAt ?? current.lastChangedAt
+        let age = max(0, now.timeIntervalSince(referenceTime))
         switch current.status {
         case .waitingPermission, .waitingQuestion:
             return age <= 300
@@ -92,7 +92,8 @@ public enum FocusEngine {
         tasks: [TaskSnapshot],
         registry: SessionRegistry,
         previousFocusKey: String? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        focusAcquiredAt: Date? = nil
     ) -> FocusSnapshot {
         let activeTasks = tasks.filter { !$0.archived }
         let candidates: [TaskCandidate] = activeTasks.map { task in
@@ -116,25 +117,50 @@ public enum FocusEngine {
         let selected: TaskCandidate? = chooseCandidate(
             candidates: candidates,
             previousFocusKey: previousFocusKey,
-            now: now
+            now: now,
+            focusAcquiredAt: focusAcquiredAt
         )
 
         let sortedSessions = registry.allSessionsSorted()
         let globalStatus: RuntimeStatus
+        let focusedTaskKey: String?
+        let focusedProjectPath: String?
+        let focusedSessionId: String?
+
         if let topSession = sortedSessions.first, topSession.status.isAttentionRequired {
             globalStatus = topSession.status
+            if let selected, selected.session?.sessionId == topSession.sessionId {
+                focusedTaskKey = selected.task.id
+                focusedProjectPath = selected.task.projectPath
+                focusedSessionId = topSession.sessionId
+            } else {
+                let matchingCandidate = candidates.first { $0.session?.sessionId == topSession.sessionId }
+                focusedTaskKey = matchingCandidate?.task.id
+                focusedProjectPath = matchingCandidate?.task.projectPath
+                    ?? (topSession.projectPath.isEmpty ? nil : topSession.projectPath)
+                focusedSessionId = topSession.sessionId
+            }
         } else if let selected {
             globalStatus = selected.status
+            focusedTaskKey = selected.task.id
+            focusedProjectPath = selected.task.projectPath
+            focusedSessionId = selected.session?.sessionId
         } else if let topSession = sortedSessions.first {
             globalStatus = topSession.status
+            focusedTaskKey = nil
+            focusedProjectPath = topSession.projectPath.isEmpty ? nil : topSession.projectPath
+            focusedSessionId = topSession.sessionId
         } else {
             globalStatus = .idle
+            focusedTaskKey = nil
+            focusedProjectPath = nil
+            focusedSessionId = nil
         }
 
         return FocusSnapshot(
-            focusedTaskKey: selected?.task.id,
-            focusedProjectPath: selected?.task.projectPath ?? sortedSessions.first?.projectPath,
-            focusedSessionId: selected?.session?.sessionId ?? sortedSessions.first?.sessionId,
+            focusedTaskKey: focusedTaskKey,
+            focusedProjectPath: focusedProjectPath,
+            focusedSessionId: focusedSessionId,
             status: globalStatus,
             attentionCount: registry.attentionCount,
             activeSessions: sortedSessions,
@@ -146,7 +172,8 @@ public enum FocusEngine {
     private static func chooseCandidate(
         candidates: [TaskCandidate],
         previousFocusKey: String?,
-        now: Date
+        now: Date,
+        focusAcquiredAt: Date?
     ) -> TaskCandidate? {
         guard !candidates.isEmpty else { return nil }
 
@@ -159,10 +186,15 @@ public enum FocusEngine {
             }) else {
                 return current
             }
-            if shouldHoldFocus(current: current, candidate: bestChallenger, now: now) {
+            if shouldHoldFocus(
+                current: current,
+                candidate: bestChallenger,
+                now: now,
+                focusAcquiredAt: focusAcquiredAt
+            ) {
                 return current
             }
-            if bestChallenger.score >= current.score {
+            if bestChallenger.score > current.score {
                 return bestChallenger
             }
             return current

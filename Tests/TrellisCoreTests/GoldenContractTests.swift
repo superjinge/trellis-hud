@@ -334,6 +334,209 @@ extension TrellisCoreTestRunner {
             try assertGolden(String(data: truncated, encoding: .utf8) != nil, "utf8(\(id)): invalid UTF-8 output")
         }
     }
+
+    public static func testGoldenSessionLifecycleContract() throws {
+        let obj = try loadGoldenJSON("session-lifecycle-v1.json")
+
+        // 1. Stale grace window & recovery
+        for sc in obj["staleGraceCases"] as? [[String: Any]] ?? [] {
+            let id = sc["id"] as? String ?? "?"
+            let activeTimeout = (sc["activeTimeoutSeconds"] as? NSNumber)?.doubleValue ?? 300
+            let registeredTimeout = (sc["registeredTimeoutSeconds"] as? NSNumber)?.doubleValue ?? 90
+            var registry = SessionRegistry(
+                activeTimeoutSeconds: activeTimeout,
+                registeredTimeoutSeconds: registeredTimeout
+            )
+
+            let initObj = sc["initialEvent"] as? [String: Any] ?? [:]
+            let sessionId = initObj["sessionId"] as? String ?? "s"
+            registry.apply(HookEvent(
+                sessionId: sessionId,
+                agentKind: initObj["agentKind"] as? String ?? "unknown",
+                project: initObj["project"] as? String ?? "/tmp",
+                eventName: initObj["eventName"] as? String ?? "PreToolUse",
+                timestamp: (initObj["timestamp"] as? NSNumber)?.int64Value ?? 0
+            ))
+
+            if let checks = sc["checks"] as? [[String: Any]] {
+                for chk in checks {
+                    let nowTs = (chk["now"] as? NSNumber)?.doubleValue ?? 0
+                    _ = registry.prune(now: Date(timeIntervalSince1970: nowTs))
+                    let expectedRetained = chk["expectedRetained"] as? Bool ?? false
+                    let session = registry.sessions[sessionId]
+                    try assertGolden((session != nil) == expectedRetained, "\(id)@\(nowTs): retained mismatch")
+                    if let expectedStatus = chk["expectedStatus"] as? String {
+                        try assertGolden(session?.status.rawValue == expectedStatus, "\(id)@\(nowTs): status expected \(expectedStatus), got \(session?.status.rawValue ?? "nil")")
+                    }
+                    if let expectedStaleSince = (chk["expectedStaleSince"] as? NSNumber)?.doubleValue {
+                        try assertGolden(session?.staleSince == Date(timeIntervalSince1970: expectedStaleSince), "\(id)@\(nowTs): staleSince mismatch")
+                    } else {
+                        try assertGolden(session?.staleSince == nil, "\(id)@\(nowTs): expected nil staleSince")
+                    }
+                }
+            } else if let staleAt = (sc["staleAt"] as? NSNumber)?.doubleValue,
+                      let recObj = sc["recoveryEvent"] as? [String: Any] {
+                _ = registry.prune(now: Date(timeIntervalSince1970: staleAt))
+                registry.apply(HookEvent(
+                    sessionId: recObj["sessionId"] as? String ?? sessionId,
+                    agentKind: recObj["agentKind"] as? String ?? "unknown",
+                    project: recObj["project"] as? String ?? "/tmp",
+                    eventName: recObj["eventName"] as? String ?? "PostToolUse",
+                    timestamp: (recObj["timestamp"] as? NSNumber)?.int64Value ?? 0
+                ))
+                let session = registry.sessions[sessionId]
+                let expectedStatus = sc["expectedStatus"] as? String ?? ""
+                try assertGolden(session?.status.rawValue == expectedStatus, "\(id): expected \(expectedStatus), got \(session?.status.rawValue ?? "nil")")
+                try assertGolden(session?.staleSince == nil, "\(id): expected staleSince cleared")
+            }
+        }
+
+        // 2. Same-second ordering
+        for oc in obj["sameSecondOrderingCases"] as? [[String: Any]] ?? [] {
+            let id = oc["id"] as? String ?? "?"
+            let first = oc["firstEvent"] as? [String: Any] ?? [:]
+            let second = oc["secondEvent"] as? [String: Any] ?? [:]
+            var registry = SessionRegistry()
+            registry.apply(HookEvent(
+                sessionId: "s-ord",
+                agentKind: "claude",
+                project: "/tmp/golden-session",
+                eventName: first["eventName"] as? String ?? "Stop",
+                isError: first["isError"] as? Bool ?? false,
+                timestamp: (first["timestamp"] as? NSNumber)?.int64Value ?? 0
+            ))
+            let accepted = registry.apply(HookEvent(
+                sessionId: "s-ord",
+                agentKind: "claude",
+                project: "/tmp/golden-session",
+                eventName: second["eventName"] as? String ?? "PreToolUse",
+                isError: second["isError"] as? Bool ?? false,
+                timestamp: (second["timestamp"] as? NSNumber)?.int64Value ?? 0
+            ))
+            let expAccepted = oc["expectedSecondAccepted"] as? Bool ?? false
+            let expStatus = oc["expectedStatus"] as? String ?? ""
+            let expEvent = oc["expectedEventName"] as? String ?? ""
+            try assertGolden(accepted == expAccepted, "\(id): accepted expected \(expAccepted), got \(accepted)")
+            try assertGolden(registry.sessions["s-ord"]?.status.rawValue == expStatus, "\(id): status expected \(expStatus), got \(registry.sessions["s-ord"]?.status.rawValue ?? "nil")")
+            try assertGolden(registry.sessions["s-ord"]?.eventName == expEvent, "\(id): eventName expected \(expEvent), got \(registry.sessions["s-ord"]?.eventName ?? "nil")")
+        }
+
+        // 3. Status derivation & outcome
+        for dc in obj["statusDerivationCases"] as? [[String: Any]] ?? [] {
+            let id = dc["id"] as? String ?? "?"
+            var registry = SessionRegistry()
+            registry.apply(HookEvent(
+                sessionId: "s-der",
+                agentKind: "claude",
+                project: "/tmp/golden-session",
+                eventName: dc["eventName"] as? String ?? "",
+                isError: dc["isError"] as? Bool ?? false,
+                timestamp: 100
+            ))
+            let expStatus = dc["expectedStatus"] as? String ?? ""
+            let expOutcome = dc["expectedOutcome"] as? String ?? ""
+            try assertGolden(registry.sessions["s-der"]?.status.rawValue == expStatus, "\(id): status expected \(expStatus)")
+            try assertGolden(registry.recentActivities.last?.outcome.rawValue == expOutcome, "\(id): outcome expected \(expOutcome)")
+        }
+
+        // 4. taskId update semantics
+        for tc in obj["taskIdUpdateCases"] as? [[String: Any]] ?? [] {
+            let id = tc["id"] as? String ?? "?"
+            var registry = SessionRegistry()
+            registry.apply(HookEvent(
+                sessionId: "s-task",
+                agentKind: "claude",
+                project: "/tmp/golden-session",
+                taskId: tc["initialTaskId"] as? String,
+                eventName: "PreToolUse",
+                timestamp: 100
+            ))
+            let nextTaskId: String? = (tc["nextTaskId"] is NSNull) ? nil : (tc["nextTaskId"] as? String)
+            registry.apply(HookEvent(
+                sessionId: "s-task",
+                agentKind: "claude",
+                project: "/tmp/golden-session",
+                taskId: nextTaskId,
+                eventName: "PostToolUse",
+                timestamp: 101
+            ))
+            let expTaskId: String? = (tc["expectedTaskId"] is NSNull) ? nil : (tc["expectedTaskId"] as? String)
+            try assertGolden(registry.sessions["s-task"]?.taskId == expTaskId, "\(id): expected taskId \(expTaskId ?? "nil"), got \(registry.sessions["s-task"]?.taskId ?? "nil")")
+        }
+
+        // 5. Focus cases
+        if let focus = obj["focusCases"] as? [String: Any] {
+            if let hold = focus["holdClock"] as? [String: Any] {
+                let acq = Date(timeIntervalSince1970: (hold["currentAcquiredAt"] as? NSNumber)?.doubleValue ?? 0)
+                let changed = Date(timeIntervalSince1970: (hold["currentLastChangedAt"] as? NSNumber)?.doubleValue ?? 0)
+                let holdNow = Date(timeIntervalSince1970: (hold["holdCheckNow"] as? NSNumber)?.doubleValue ?? 0)
+                let relNow = Date(timeIntervalSince1970: (hold["releaseCheckNow"] as? NSNumber)?.doubleValue ?? 0)
+                let cur = FocusEngine.TaskCandidate(
+                    task: TaskSnapshot(projectName: "a", projectPath: "/tmp/a", dir: "12-01-a", record: TaskRecord(id: "12-01-a", title: "A", status: "in_progress"), mtime: changed),
+                    session: nil,
+                    status: .working,
+                    score: 500,
+                    lastChangedAt: changed
+                )
+                let chal = FocusEngine.TaskCandidate(
+                    task: TaskSnapshot(projectName: "b", projectPath: "/tmp/b", dir: "12-02-b", record: TaskRecord(id: "12-02-b", title: "B", status: "in_progress"), mtime: changed),
+                    session: nil,
+                    status: .working,
+                    score: 500,
+                    lastChangedAt: changed
+                )
+                let gotHold = FocusEngine.shouldHoldFocus(current: cur, candidate: chal, now: holdNow, focusAcquiredAt: acq)
+                let gotRel = FocusEngine.shouldHoldFocus(current: cur, candidate: chal, now: relNow, focusAcquiredAt: acq)
+                try assertGolden(gotHold == (hold["expectedHold"] as? Bool ?? true), "holdClock expectedHold mismatch")
+                try assertGolden(gotRel == (hold["expectedRelease"] as? Bool ?? false), "holdClock expectedRelease mismatch")
+            }
+
+            if let eq = focus["equalScoreAntiPingPong"] as? [String: Any] {
+                let curDir = eq["currentDir"] as? String ?? "12-01-a"
+                let chalDir = eq["challengerDir"] as? String ?? "12-02-b"
+                let taskCur = TaskSnapshot(projectName: "a", projectPath: "/tmp/a", dir: curDir, record: TaskRecord(id: curDir, title: "A", status: "in_progress"), mtime: Date(timeIntervalSince1970: 100))
+                let taskChal = TaskSnapshot(projectName: "b", projectPath: "/tmp/b", dir: chalDir, record: TaskRecord(id: chalDir, title: "B", status: "in_progress"), mtime: Date(timeIntervalSince1970: 120))
+                var reg = SessionRegistry()
+                reg.apply(HookEvent(sessionId: "sa", project: "/tmp/a", taskId: curDir, eventName: "PreToolUse", timestamp: 100))
+                reg.apply(HookEvent(sessionId: "sb", project: "/tmp/b", taskId: chalDir, eventName: "PreToolUse", timestamp: 120))
+                let snap = FocusEngine.buildFocusSnapshot(
+                    tasks: [taskCur, taskChal],
+                    registry: reg,
+                    previousFocusKey: taskCur.id,
+                    now: Date(timeIntervalSince1970: 120),
+                    focusAcquiredAt: Date(timeIntervalSince1970: 100)
+                )
+                try assertGolden(snap.focusedTaskKey == taskCur.id, "equalScoreAntiPingPong should keep \(taskCur.id), got \(snap.focusedTaskKey ?? "nil")")
+            }
+
+            if let urg = focus["urgentSessionNoSplitBrain"] as? [String: Any] {
+                let projA = urg["projectA"] as? String ?? "/tmp/golden-focus-a"
+                let projB = urg["projectB"] as? String ?? "/tmp/golden-focus-b"
+                let sB = urg["sessionBId"] as? String ?? "s-urgent-b"
+                let taskA = TaskSnapshot(projectName: "a", projectPath: projA, dir: "12-01-a", record: TaskRecord(id: "12-01-a", title: "A", status: "in_progress"))
+                var reg = SessionRegistry()
+                reg.apply(HookEvent(sessionId: "s-a", project: projA, taskId: "12-01-a", eventName: "PreToolUse", timestamp: 100))
+                reg.apply(HookEvent(sessionId: sB, project: projB, eventName: "permission_request", timestamp: 101))
+                let snap = FocusEngine.buildFocusSnapshot(tasks: [taskA], registry: reg, previousFocusKey: taskA.id, now: Date(timeIntervalSince1970: 105))
+                try assertGolden(snap.status.rawValue == (urg["expectedStatus"] as? String), "urgent status mismatch")
+                try assertGolden(snap.focusedTaskKey == nil, "urgent unlinked session must clear focusedTaskKey")
+                try assertGolden(snap.focusedProjectPath == ConfigStore.normalizePath(projB), "urgent project path mismatch")
+                try assertGolden(snap.focusedSessionId == sB, "urgent session id mismatch")
+            }
+
+            for tp in focus["taskStatusPriority"] as? [[String: Any]] ?? [] {
+                let id = tp["id"] as? String ?? "?"
+                let recStatus = tp["recordStatus"] as? String ?? "planning"
+                let task = TaskSnapshot(projectName: "a", projectPath: "/tmp/a", dir: "12-01-t", record: TaskRecord(id: "12-01-t", title: "T", status: recStatus))
+                let session: AgentSessionState? = (tp["sessionStatus"] as? String).flatMap { RuntimeStatus(rawValue: $0) }.map {
+                    AgentSessionState(sessionId: "st", agent: .claude, projectPath: "/tmp/a", status: $0)
+                }
+                let got = FocusEngine.deriveTaskStatus(task: task, session: session).rawValue
+                let exp = tp["expectedStatus"] as? String ?? ""
+                try assertGolden(got == exp, "\(id): expected \(exp), got \(got)")
+            }
+        }
+    }
 }
 
 #if canImport(Testing)
@@ -355,5 +558,9 @@ extension TrellisCoreTestRunner {
 
 @Test func goldenWorkflowSelectionAndUTF8Contract() throws {
     try TrellisCoreTestRunner.testGoldenWorkflowSelectionAndUTF8Contract()
+}
+
+@Test func goldenSessionLifecycleContract() throws {
+    try TrellisCoreTestRunner.testGoldenSessionLifecycleContract()
 }
 #endif

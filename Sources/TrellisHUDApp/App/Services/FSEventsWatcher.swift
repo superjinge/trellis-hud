@@ -14,6 +14,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
     private var watchedPaths: [String] = []
     private var pendingDebounce: DispatchWorkItem?
     private var pendingBatch: WorkspaceChangeBatch?
+    private var isStopped = false
     private let channelsRoot: String
 
     public init(
@@ -34,9 +35,10 @@ public final class FSEventsWatcher: @unchecked Sendable {
     }
 
     /// Updates the watched directory set. Automatically includes `~/.trellis/channels/` if present.
+    /// Ignored after `stop()` so shutdown races cannot resurrect a stopped stream.
     public func updatePaths(_ trellisDirs: [String]) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             var desired = Set(trellisDirs.filter { FileManager.default.fileExists(atPath: $0) })
             if FileManager.default.fileExists(atPath: self.channelsRoot) {
                 desired.insert(self.channelsRoot)
@@ -66,6 +68,8 @@ public final class FSEventsWatcher: @unchecked Sendable {
     }
 
     private func stopLocked() {
+        isStopped = true
+        watchedPaths.removeAll()
         pendingDebounce?.cancel()
         pendingDebounce = nil
         pendingBatch = nil
@@ -128,11 +132,17 @@ public final class FSEventsWatcher: @unchecked Sendable {
         }
 
         FSEventStreamSetDispatchQueue(stream, queue)
-        FSEventStreamStart(stream)
+        guard FSEventStreamStart(stream) else {
+            FSEventStreamInvalidate(stream)
+            FSEventStreamRelease(stream)
+            watchedPaths.removeAll()
+            return
+        }
         streamRef = stream
     }
 
     private func handleRawPaths(_ paths: [String]) {
+        guard !isStopped else { return }
         let incoming = WorkspaceChangeClassifier.classify(paths: paths, channelsRoot: channelsRoot)
         guard !incoming.isEmpty else { return }
 
@@ -144,7 +154,9 @@ public final class FSEventsWatcher: @unchecked Sendable {
 
         pendingDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let batch = self.pendingBatch else { return }
+            guard let self else { return }
+            self.pendingDebounce = nil
+            guard !self.isStopped, let batch = self.pendingBatch else { return }
             self.pendingBatch = nil
             self.onChange(batch)
         }

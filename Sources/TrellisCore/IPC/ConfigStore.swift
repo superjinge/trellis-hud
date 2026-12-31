@@ -1,4 +1,9 @@
+import Darwin
 import Foundation
+
+// `struct flock` in Darwin shadows the `flock(2)` C function in Swift; bind it directly.
+@_silgen_name("flock")
+private func trellisFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 /// Manages HUD configuration, socket path derivation, and inbox queue paths.
 /// Wire- and path-compatible with `trellis-card` (`~/Library/Application Support/trellis-card/`).
@@ -96,6 +101,49 @@ public struct ConfigStore: Sendable {
         (try? loadStrict()) ?? HUDConfig()
     }
 
+    public static func clampEdgeVerticalRatio(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.35 }
+        return min(max(value, 0.08), 0.92)
+    }
+
+    private static func sanitize(_ config: HUDConfig) -> HUDConfig {
+        var copy = config
+        copy.edgeVerticalRatio = clampEdgeVerticalRatio(config.edgeVerticalRatio)
+        return copy
+    }
+
+    private func withConfigLock<T>(_ body: () throws -> T) throws -> T {
+        let fm = FileManager.default
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        let lockPath = configDir.appendingPathComponent(".config.lock", isDirectory: false).path
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR, mode_t(0o600))
+        guard fd >= 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to open config lock at \(lockPath)"]
+            )
+        }
+        defer { Darwin.close(fd) }
+        var rc: Int32 = -1
+        repeat {
+            rc = trellisFlock(fd, LOCK_EX)
+        } while rc != 0 && errno == EINTR
+        if rc == 0 {
+            defer { _ = trellisFlock(fd, LOCK_UN) }
+            return try body()
+        }
+        let lockErr = errno
+        if lockErr == ENOTSUP || lockErr == EOPNOTSUPP {
+            return try body()
+        }
+        throw NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(lockErr),
+            userInfo: [NSLocalizedDescriptionKey: "Failed to acquire config lock at \(lockPath)"]
+        )
+    }
+
     /// Strict read used before mutating writes so transient I/O errors or corrupt JSON
     /// are never silently overwritten with empty defaults.
     public func loadStrict() throws -> HUDConfig {
@@ -114,37 +162,47 @@ public struct ConfigStore: Sendable {
         }
 
         let data = try Data(contentsOf: sourceURL)
-        return try JSONDecoder().decode(HUDConfig.self, from: data)
+        return Self.sanitize(try JSONDecoder().decode(HUDConfig.self, from: data))
     }
 
     public func save(_ config: HUDConfig) throws {
+        try withConfigLock {
+            try saveUnlocked(config)
+        }
+    }
+
+    private func saveUnlocked(_ config: HUDConfig) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(config)
+        let data = try encoder.encode(Self.sanitize(config))
         try data.write(to: configFileURL, options: .atomic)
     }
 
     @discardableResult
     public func addRoot(_ path: String) throws -> HUDConfig {
-        var config = try loadStrict()
-        let normalized = Self.normalizePath(path)
-        config.initialized = true
-        if !config.roots.contains(where: { Self.normalizePath($0) == normalized }) {
-            config.roots.append(normalized)
+        try withConfigLock {
+            var config = try loadStrict()
+            let normalized = Self.normalizePath(path)
+            config.initialized = true
+            if !config.roots.contains(where: { Self.normalizePath($0) == normalized }) {
+                config.roots.append(normalized)
+            }
+            try saveUnlocked(config)
+            return config
         }
-        try save(config)
-        return config
     }
 
     @discardableResult
     public func removeRoot(_ path: String) throws -> HUDConfig {
-        var config = try loadStrict()
-        let normalized = Self.normalizePath(path)
-        config.roots.removeAll { $0 == path || Self.normalizePath($0) == normalized }
-        try save(config)
-        return config
+        try withConfigLock {
+            var config = try loadStrict()
+            let normalized = Self.normalizePath(path)
+            config.roots.removeAll { $0 == path || Self.normalizePath($0) == normalized }
+            try saveUnlocked(config)
+            return config
+        }
     }
 
     @discardableResult
@@ -157,12 +215,14 @@ public struct ConfigStore: Sendable {
         guard FileManager.default.fileExists(atPath: tasksDir.path, isDirectory: &isDir), isDir.boolValue else {
             return false
         }
-        var config = try loadStrict()
-        if config.dynamicProjects.contains(where: { Self.normalizePath($0) == normalized }) {
-            return false
+        return try withConfigLock {
+            var config = try loadStrict()
+            if config.dynamicProjects.contains(where: { Self.normalizePath($0) == normalized }) {
+                return false
+            }
+            config.dynamicProjects.append(normalized)
+            try saveUnlocked(config)
+            return true
         }
-        config.dynamicProjects.append(normalized)
-        try save(config)
-        return true
     }
 }

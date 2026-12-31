@@ -546,15 +546,10 @@ public enum SpecAndGitAnalyzer: Sendable {
                 continue
             }
 
-            if t.isEmpty { continue }
+            let cleaned = stripHTMLComments(from: rawLine, inComment: &inHtmlComment).trimmingCharacters(in: .whitespaces)
+            if cleaned.isEmpty { continue }
 
-            if t.contains("<!--") { inHtmlComment = true }
-            if inHtmlComment {
-                if t.contains("-->") { inHtmlComment = false }
-                continue
-            }
-
-            let lower = t.lowercased()
+            let lower = cleaned.lowercased()
             if lower.contains("(to be filled")
                 || lower.contains("to be filled by the team")
                 || lower.contains("| to fill |")
@@ -564,7 +559,7 @@ public enum SpecAndGitAnalyzer: Sendable {
                 continue
             }
 
-            if t.hasPrefix("#") || t == "---" || t.hasPrefix(">") {
+            if cleaned.hasPrefix("#") || cleaned == "---" || cleaned.hasPrefix(">") {
                 continue
             }
 
@@ -572,6 +567,29 @@ public enum SpecAndGitAnalyzer: Sendable {
         }
 
         return (sawPlaceholder && substantiveLines < 12) || substantiveLines < 5
+    }
+
+    private static func stripHTMLComments(from line: String, inComment: inout Bool) -> String {
+        var output = ""
+        var remaining = line[...]
+        while !remaining.isEmpty {
+            if inComment {
+                if let endRange = remaining.range(of: "-->") {
+                    inComment = false
+                    remaining = remaining[endRange.upperBound...]
+                } else {
+                    break
+                }
+            } else if let startRange = remaining.range(of: "<!--") {
+                output.append(contentsOf: remaining[..<startRange.lowerBound])
+                inComment = true
+                remaining = remaining[startRange.upperBound...]
+            } else {
+                output.append(contentsOf: remaining)
+                break
+            }
+        }
+        return output
     }
 
     private static func globToRegex(_ pattern: String) -> String {
@@ -791,10 +809,13 @@ public enum SpecAndGitAnalyzer: Sendable {
     }
 
     private static func runGit(args: [String], cwd: String, timeoutSeconds: Double) -> String? {
+        var env = ProcessInfo.processInfo.environment
+        env["LC_ALL"] = "C"
         let result = SubprocessRunner.run(
             executable: "/usr/bin/git",
             arguments: args,
             currentDirectory: cwd,
+            environment: env,
             timeoutSeconds: timeoutSeconds
         )
         return result.succeeded ? result.stdout : nil
