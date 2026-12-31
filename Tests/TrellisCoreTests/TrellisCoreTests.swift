@@ -1499,6 +1499,11 @@ public enum TrellisCoreTestRunner {
         try testWorkspaceChangeClassifierScopesAndBatchMerging()
         try testWorkspaceRefreshPlanRoutingSelectedAndOtherProjects()
         try testProjectScannerArchiveCacheHitInvalidationAndEviction()
+        try testGoldenFixturesStayInSyncWithSiblingTrellisRepo()
+        try testGoldenTaskHierarchyContract()
+        try testGoldenWorktreeRootsContract()
+        try testGoldenHookEventsContract()
+        try testGoldenWorkflowSelectionAndUTF8Contract()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {

@@ -257,6 +257,41 @@ public enum ProjectScanner: Sendable {
         }
     }
 
+    /// Truncates `data` to at most `maxBytes` without splitting a UTF-8 multi-byte sequence.
+    /// `maxBytes <= 0` returns `data` unchanged. Mirrors Trellis's `truncate_utf8`/`truncateUtf8`.
+    public static func truncateUTF8(_ data: Data, maxBytes: Int) -> Data {
+        guard maxBytes > 0, data.count > maxBytes else { return data }
+        let start = data.startIndex
+        var end = maxBytes
+        // Back off over continuation bytes (10xxxxxx) to find the lead byte.
+        while end > 0 && (data[start + end - 1] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        if end == 0 {
+            return Data()
+        }
+        let lead = data[start + end - 1]
+        if (lead & 0x80) != 0 {
+            let seqLen: Int
+            if (lead & 0xE0) == 0xC0 {
+                seqLen = 2
+            } else if (lead & 0xF0) == 0xE0 {
+                seqLen = 3
+            } else if (lead & 0xF8) == 0xF0 {
+                seqLen = 4
+            } else {
+                seqLen = 1
+            }
+            // Keep all `maxBytes` bytes if the multi-byte sequence completes cleanly;
+            // otherwise drop the incomplete sequence (lead byte + continuation bytes).
+            if end - 1 + seqLen <= maxBytes {
+                return Data(data[start..<(start + maxBytes)])
+            }
+            return Data(data[start..<(start + end - 1)])
+        }
+        return Data(data[start..<(start + end)])
+    }
+
     /// Safely loads a Markdown or text document inside `taskDir` with full symlink-resolved
     /// path-traversal protection (symlinks escaping `taskDir` are rejected).
     public static func loadTaskDocument(taskDir: String, relativePath: String) -> String? {
@@ -284,7 +319,7 @@ public enum ProjectScanner: Sendable {
 
         guard let data = try? Data(contentsOf: resolvedTargetURL) else { return nil }
         if data.count > maxDocumentBytes {
-            let sliced = data.prefix(maxDocumentBytes)
+            let sliced = truncateUTF8(data, maxBytes: maxDocumentBytes)
             let text = String(decoding: sliced, as: UTF8.self)
             return text + "\n\n… (Document truncated at 512 KB)"
         }

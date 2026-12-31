@@ -39,7 +39,8 @@ let package = Package(
         .testTarget(
             name: "TrellisCoreTests",
             dependencies: ["TrellisCore"],
-            path: "Tests/TrellisCoreTests"
+            path: "Tests/TrellisCoreTests",
+            exclude: ["Fixtures"]
         ),
     ]
 )
