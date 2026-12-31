@@ -61,6 +61,11 @@ struct ProjectUpgradePopoverView: View {
         .padding(14)
         .frame(width: 560)
         .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: showModeSwitcher) { _, shown in
+            if !shown && store.upgradePopoverMode == .batch {
+                store.upgradePopoverMode = .current
+            }
+        }
     }
 
     @ViewBuilder
@@ -113,7 +118,7 @@ struct ProjectUpgradePopoverView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(store.isRunningUpgradeAction || store.isRunningBatchUpgrade)
+            .disabled(store.isAnyMutationRunning)
             .help(l10n.t(
                 "Inspect unified diffs without modifying files on disk",
                 "只读查看所有冲突文件的 unified diff，不修改磁盘文件"
@@ -133,7 +138,7 @@ struct ProjectUpgradePopoverView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(store.isRunningUpgradeAction || store.isRunningBatchUpgrade || !store.selectedProjectNeedsUpdate)
+            .disabled(store.isAnyMutationRunning || !store.selectedProjectNeedsUpdate)
             .help(l10n.t(
                 "Update unmodified templates, write .new copies beside modified files, and copy an AI merge prompt",
                 "更新未修改模板，在本地修改文件旁写入 .new 副本并自动复制 AI 合并提示词"
@@ -147,7 +152,7 @@ struct ProjectUpgradePopoverView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(store.isRunningUpgradeAction || store.isRunningBatchUpgrade || !store.selectedProjectNeedsUpdate)
+            .disabled(store.isAnyMutationRunning || !store.selectedProjectNeedsUpdate)
             .help(l10n.t(
                 "Update unmodified templates only and skip locally modified files",
                 "仅更新未修改的模板文件，跳过所有本地冲突文件"
@@ -213,7 +218,7 @@ struct ProjectUpgradePopoverView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .disabled(store.isRunningBatchUpgrade || store.isRunningUpgradeAction || selectedCount == 0)
+            .disabled(store.isAnyMutationRunning || selectedCount == 0)
             .help(l10n.t(
                 "Run `trellis update --create-new --migrate` on checked workspaces and copy a combined AI merge prompt",
                 "按序对勾选工作区执行 `trellis update --create-new --migrate`，生成 .new 副本并自动复制跨项目 AI 合并提示词"
@@ -227,13 +232,27 @@ struct ProjectUpgradePopoverView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(store.isRunningBatchUpgrade || store.isRunningUpgradeAction || selectedCount == 0)
+            .disabled(store.isAnyMutationRunning || selectedCount == 0)
             .help(l10n.t(
                 "Update unmodified templates only across checked workspaces and skip conflicts",
                 "仅更新勾选工作区中未修改的模板文件，跳过所有冲突"
             ))
 
             Spacer()
+
+            if !store.batchUpdateItems.isEmpty && !store.isRunningBatchUpgrade {
+                Button {
+                    store.resetBatchUpgrade()
+                } label: {
+                    Label(
+                        l10n.t("Reset", "重新选择"),
+                        systemImage: "arrow.counterclockwise"
+                    )
+                    .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
 
             if !conflictItems.isEmpty {
                 Button {

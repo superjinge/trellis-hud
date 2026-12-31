@@ -107,11 +107,15 @@ public struct LaunchAtLoginManager: Sendable {
             homeDirectoryPath: home.path,
             enableLaunchdOverride: { label in
                 let domainTarget = "gui/\(getuid())/\(label)"
-                _ = SubprocessRunner.run(
+                let result = SubprocessRunner.run(
                     executable: "/bin/launchctl",
                     arguments: ["enable", domainTarget],
                     timeoutSeconds: 2.0
                 )
+                if !result.succeeded {
+                    let detail = result.timedOut ? "timed out" : result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    fputs("[TrellisHUD] launchctl enable \(domainTarget) failed (exit \(result.exitCode)): \(detail)\n", stderr)
+                }
             },
             queryLaunchdDisabledState: { label in
                 let domain = "gui/\(getuid())"
@@ -163,7 +167,10 @@ public struct LaunchAtLoginManager: Sendable {
             disabledBySystem = disabled
         }
 
-        let enabled = (registered != nil) && !disabledBySystem
+        let executableExists = registered.map {
+            FileManager.default.isExecutableFile(atPath: $0.executablePath)
+        } ?? false
+        let enabled = (registered != nil) && executableExists && !disabledBySystem
 
         return LaunchAtLoginStatus(
             isSupported: supported,
@@ -220,13 +227,13 @@ public struct LaunchAtLoginManager: Sendable {
     @discardableResult
     public func syncExistingAgentIfNeeded() -> LaunchAtLoginStatus {
         let status = currentStatus(checkSystemOverrides: true)
-        guard status.isEnabled,
+        guard let registeredExec = status.registeredExecutablePath,
+              !status.isDisabledBySystem,
               isSupported,
               let bundleIdentifier,
               let plistURL,
               let currentExec = executablePath,
-              let registeredExec = status.registeredExecutablePath,
-              registeredExec != currentExec else {
+              !Self.pathsEquivalent(registeredExec, currentExec) else {
             return status
         }
 
@@ -285,13 +292,35 @@ public struct LaunchAtLoginManager: Sendable {
 
     public static func isPathInApplications(_ path: String, homeDirectoryPath: String) -> Bool {
         let normalized = normalizePath(path)
-        let userApps = normalizePath(
-            URL(fileURLWithPath: homeDirectoryPath).appendingPathComponent("Applications").path
-        )
-        return normalized == "/Applications"
-            || normalized.hasPrefix("/Applications/")
-            || normalized == userApps
-            || normalized.hasPrefix(userApps + "/")
+        let resolved = resolvedPath(path)
+        let userAppsURL = URL(fileURLWithPath: ConfigStore.expandHome(homeDirectoryPath))
+            .appendingPathComponent("Applications")
+        let userApps = normalizePath(userAppsURL.path)
+        let resolvedUserApps = resolvedPath(userAppsURL.path)
+        let resolvedSystemApps = resolvedPath("/Applications")
+
+        func matchesRoot(_ candidate: String, _ root: String) -> Bool {
+            candidate == root || candidate.hasPrefix(root + "/")
+        }
+
+        return matchesRoot(normalized, "/Applications")
+            || matchesRoot(resolved, "/Applications")
+            || matchesRoot(resolved, resolvedSystemApps)
+            || matchesRoot(normalized, userApps)
+            || matchesRoot(resolved, resolvedUserApps)
+    }
+
+    private static func pathsEquivalent(_ lhs: String, _ rhs: String) -> Bool {
+        normalizePath(lhs) == normalizePath(rhs) || resolvedPath(lhs) == resolvedPath(rhs)
+    }
+
+    private static func resolvedPath(_ rawPath: String) -> String {
+        let expanded = ConfigStore.expandHome(rawPath)
+        let path = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+        if path.count > 1 && path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
     }
 
     // MARK: Private Helpers

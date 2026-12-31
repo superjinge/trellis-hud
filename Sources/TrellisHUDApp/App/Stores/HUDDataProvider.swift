@@ -59,6 +59,8 @@ public struct AgentHookStatusInfo: Sendable, Equatable, Identifiable, Hashable {
     public var configPath: String
     public var isSupported: Bool
     public var detail: String?
+    public var health: HookInstallHealth
+    public var diagnostic: String?
 
     public init(
         agent: AgentKind,
@@ -66,7 +68,9 @@ public struct AgentHookStatusInfo: Sendable, Equatable, Identifiable, Hashable {
         configExists: Bool,
         configPath: String,
         isSupported: Bool = true,
-        detail: String? = nil
+        detail: String? = nil,
+        health: HookInstallHealth = .missing,
+        diagnostic: String? = nil
     ) {
         self.agent = agent
         self.installed = installed
@@ -74,6 +78,8 @@ public struct AgentHookStatusInfo: Sendable, Equatable, Identifiable, Hashable {
         self.configPath = configPath
         self.isSupported = isSupported
         self.detail = detail
+        self.health = health
+        self.diagnostic = diagnostic
     }
 }
 
@@ -271,7 +277,9 @@ public struct HUDDataProvider: Sendable {
                         configExists: st.configExists,
                         configPath: st.configPath,
                         isSupported: true,
-                        detail: st.agent == .antigravity ? "Hooks + trellis mem" : nil
+                        detail: st.agent == .antigravity ? "Hooks + trellis mem" : nil,
+                        health: st.health,
+                        diagnostic: st.diagnostic
                     )
                 }
             },
@@ -284,7 +292,9 @@ public struct HUDDataProvider: Sendable {
                     configExists: st.configExists,
                     configPath: st.configPath,
                     isSupported: true,
-                    detail: st.agent == .antigravity ? "Hooks + trellis mem" : nil
+                    detail: st.agent == .antigravity ? "Hooks + trellis mem" : nil,
+                    health: st.health,
+                    diagnostic: st.diagnostic
                 )
             },
             getLaunchAtLoginStatus: {

@@ -1514,6 +1514,15 @@ public enum TrellisCoreTestRunner {
         try testGoldenHookEventsContract()
         try testGoldenWorkflowSelectionAndUTF8Contract()
         try testGoldenSessionLifecycleContract()
+        try testHUDPresentationOverlayAndEscapeInvariants()
+        try testHUDPresentationAnimationHoverAndModeTransitions()
+        try testPointerGestureCornersDragTapAndCancellation()
+        try testHookInstallerHealthDiagnosticsAndTOMLHardening()
+        try testLaunchAtLoginDanglingExecutableIsNotEnabledButStillRepairs()
+        try testDocumentLoaderStateTransitionsAndStaleRejection()
+        try testPendingIncrementalRefreshAndCancellationMatrix()
+        try testProjectScopedMutationMutualExclusion()
+        try testToastQueueErrorPriorityAndCollapsedDeferral()
     }
 
     public static func testSpecBudgetLimitsAndOversizedEvaluation() throws {

@@ -4,10 +4,14 @@ import TrellisCore
 struct FlowTabView: View {
     let store: HUDStore
 
+    private enum StepDisplayMode: Equatable {
+        case current
+        case all
+        case pinned(phaseId: String)
+    }
+
     @State private var expandedChecklistGroups: Set<String> = ["implement.md", "prd.md"]
-    @State private var showActionOutput = false
-    @State private var inspectedPhaseId: String?
-    @State private var showAllWorkflowSteps = false
+    @State private var stepDisplayMode: StepDisplayMode = .current
 
     var body: some View {
         let l10n = store.l10n
@@ -32,20 +36,21 @@ struct FlowTabView: View {
 
             if let running = store.runningAction {
                 runningActionDrawer(running, l10n: l10n)
-            } else if let result = store.lastActionResult, showActionOutput {
+            } else if let result = store.lastActionResult, store.showActionOutput {
                 actionOutputDrawer(result, l10n: l10n)
             }
 
             Divider().opacity(0.55)
             humanGateActionBar(l10n: l10n)
         }
-        .onChange(of: store.lastActionResult) { _, newValue in
-            if newValue != nil {
-                showActionOutput = true
-            }
-        }
         .onChange(of: store.selectedTask?.id) { _, _ in
-            inspectedPhaseId = nil
+            stepDisplayMode = .current
+        }
+        .onChange(of: store.selectedTask?.workflowDefinition.phases) { _, newPhases in
+            if case .pinned(let phaseId) = stepDisplayMode,
+               !(newPhases ?? []).contains(where: { $0.id == phaseId }) {
+                stepDisplayMode = .current
+            }
         }
     }
 
@@ -83,7 +88,12 @@ struct FlowTabView: View {
         let phases = definition.phases.isEmpty ? WorkflowDefinition.canonicalFallback.phases : definition.phases
         let stepStates = WorkflowParser.evaluateStepStates(for: task)
         let activePhaseDef = phases.first(where: { $0.mappedPhase == task.phase }) ?? phases.last
-        let inspectedPhaseDef = inspectedPhaseId.flatMap { id in phases.first(where: { $0.id == id }) } ?? activePhaseDef
+        let inspectedPhaseDef: WorkflowPhaseDefinition? = {
+            if case .pinned(let id) = stepDisplayMode {
+                return phases.first(where: { $0.id == id }) ?? activePhaseDef
+            }
+            return activePhaseDef
+        }()
         let displayStatus = TaskHierarchy.displayStatus(for: task, allTasks: store.allProjectTasks)
         let isChildDrivenActive = displayStatus == "active" && task.record.status.lowercased() == "planning"
         let parentTask = TaskHierarchy.parentTask(for: task, in: store.allProjectTasks)
@@ -119,14 +129,20 @@ struct FlowTabView: View {
                 ForEach(Array(phases.enumerated()), id: \.element.id) { idx, phaseDef in
                     let isDoneStep = task.archived || phaseDef.mappedPhase.order < task.phase.order
                     let isCurrent = !task.archived && phaseDef.mappedPhase == task.phase
-                    let isInspected = !showAllWorkflowSteps && inspectedPhaseDef?.id == phaseDef.id && !isCurrent
+                    let isInspected: Bool = {
+                        if case .pinned(let id) = stepDisplayMode {
+                            return id == phaseDef.id && !isCurrent
+                        }
+                        return false
+                    }()
 
                     Button {
-                        showAllWorkflowSteps = false
-                        if inspectedPhaseId == phaseDef.id {
-                            inspectedPhaseId = nil
+                        if case .pinned(let id) = stepDisplayMode, id == phaseDef.id {
+                            stepDisplayMode = .current
+                        } else if isCurrent {
+                            stepDisplayMode = .current
                         } else {
-                            inspectedPhaseId = phaseDef.id
+                            stepDisplayMode = .pinned(phaseId: phaseDef.id)
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -303,7 +319,7 @@ struct FlowTabView: View {
             .background((isRunning ? Color.teal : Color.secondary).opacity(0.15), in: Capsule())
         }
         .buttonStyle(InteractiveSurfaceButtonStyle(isCapsule: true))
-        .disabled(store.selectedProject == nil || store.runningAction != nil)
+        .disabled(store.selectedProject == nil || store.isAnyMutationRunning)
         .help(l10n.t(
             "Run task.py workflow-check to validate W01-W08 workflow contracts",
             "运行 task.py workflow-check 校验 W01-W08 工作流契约"
@@ -491,18 +507,19 @@ struct FlowTabView: View {
         stepStates: [String: WorkflowStepState],
         l10n: L10n
     ) -> some View {
-        let displayedPhases = showAllWorkflowSteps ? phases : [inspectedPhase]
-        let isInspectingNonCurrent = !showAllWorkflowSteps && !task.archived && inspectedPhase.mappedPhase != task.phase
+        let showingAll = (stepDisplayMode == .all)
+        let displayedPhases = showingAll ? phases : [inspectedPhase]
+        let isInspectingNonCurrent = !showingAll && !task.archived && inspectedPhase.mappedPhase != task.phase
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                if showAllWorkflowSteps {
+                if showingAll {
                     Text(l10n.t("All Workflow Steps", "完整工作流步骤"))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 } else if isInspectingNonCurrent {
                     Button {
-                        inspectedPhaseId = nil
+                        stepDisplayMode = .current
                     } label: {
                         Text(l10n.t("Back to current", "回到当前阶段"))
                             .font(.system(size: 10, weight: .medium))
@@ -516,12 +533,12 @@ struct FlowTabView: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    showAllWorkflowSteps.toggle()
+                    stepDisplayMode = showingAll ? .current : .all
                 } label: {
                     HStack(spacing: 3) {
-                        Text(showAllWorkflowSteps ? l10n.t("Current only", "仅看当前") : l10n.t("All steps", "全部步骤"))
+                        Text(showingAll ? l10n.t("Current only", "仅看当前") : l10n.t("All steps", "全部步骤"))
                             .font(.system(size: 10, weight: .medium))
-                        Image(systemName: showAllWorkflowSteps ? "chevron.up" : "chevron.down")
+                        Image(systemName: showingAll ? "chevron.up" : "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                     }
                     .foregroundStyle(.secondary)
@@ -533,7 +550,7 @@ struct FlowTabView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(displayedPhases) { phaseDef in
-                    if showAllWorkflowSteps {
+                    if showingAll {
                         Text("Phase \(phaseDef.number) · \(l10n.phaseDefinitionLabel(phaseDef))")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(phaseDef.mappedPhase == task.phase && !task.archived ? Color.accentColor : Color.secondary)
@@ -958,7 +975,7 @@ struct FlowTabView: View {
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 Spacer()
                 Button {
-                    showActionOutput = false
+                    store.showActionOutput = false
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .semibold))
@@ -1002,9 +1019,9 @@ struct FlowTabView: View {
 
             if store.lastActionResult != nil && store.runningAction == nil {
                 Button {
-                    showActionOutput.toggle()
+                    store.showActionOutput.toggle()
                 } label: {
-                    Image(systemName: showActionOutput ? "chevron.down.square" : "doc.text.magnifyingglass")
+                    Image(systemName: store.showActionOutput ? "chevron.down.square" : "doc.text.magnifyingglass")
                         .font(.system(size: 11.5))
                         .frame(width: 24, height: 22)
                 }
@@ -1035,7 +1052,7 @@ struct FlowTabView: View {
         perform: @escaping () -> Void
     ) -> some View {
         let isRunningThis = store.runningAction == action
-        let isDisabled = store.runningAction != nil || store.selectedTask == nil
+        let isDisabled = store.isAnyMutationRunning || store.selectedTask == nil
 
         let label = HStack(spacing: 5) {
             if isRunningThis {

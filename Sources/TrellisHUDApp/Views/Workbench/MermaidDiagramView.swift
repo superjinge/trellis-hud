@@ -583,6 +583,7 @@ struct MermaidDiagramView: View {
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
+            copied = false
         }
     }
 

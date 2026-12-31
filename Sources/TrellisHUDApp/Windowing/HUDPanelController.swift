@@ -31,14 +31,6 @@ public final class HUDPanel: NSPanel {
     }
 }
 
-private struct HUDResizeEdges: OptionSet {
-    let rawValue: Int
-    static let left = HUDResizeEdges(rawValue: 1 << 0)
-    static let right = HUDResizeEdges(rawValue: 1 << 1)
-    static let bottom = HUDResizeEdges(rawValue: 1 << 2)
-    static let top = HUDResizeEdges(rawValue: 1 << 3)
-}
-
 /// Custom `NSHostingView` that:
 /// 1. Accepts first mouse click immediately (`acceptsFirstMouse -> true`) so SwiftUI buttons/tabs never drop click #1.
 /// 2. Keeps its CoreAnimation layer strictly transparent (no rectangular backdrop/shadow artifacts).
@@ -56,18 +48,13 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
     public var onResizeStateChanged: ((Bool) -> Void)?
     public var onWorkbenchResized: ((NSSize) -> Void)?
 
-    private var resizeHitInset: CGFloat { 7.0 }
-    private var cornerHitInset: CGFloat { 14.0 }
+    private var resizeHitInset: Double { 7.0 }
+    private var cornerHitInset: Double { 14.0 }
+    private var dragThreshold: Double { 4.0 }
 
-    private var dragStartMouse: NSPoint?
-    private var dragStartOrigin: NSPoint?
-    private var didExceedDragThreshold: Bool = false
-
-    private var activeResizeEdges: HUDResizeEdges = []
-    private var resizeStartMouse: NSPoint?
-    private var resizeStartFrame: NSRect?
+    private var gesture: PointerGesture = .idle
     private var trackingAreaRef: NSTrackingArea?
-    private var didSetResizeCursor: Bool = false
+    private var pushedResizeCursor: PointerCursorKind?
 
     public required init(rootView: Content) {
         super.init(rootView: rootView)
@@ -102,193 +89,154 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
         trackingAreaRef = area
     }
 
-    public override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        guard activeResizeEdges.isEmpty else { return }
-        let local = convert(event.locationInWindow, from: nil)
-        let edges = resizeEdges(at: local)
-        updateCursor(for: edges)
+    public func resetResizeCursorIfNeeded() {
+        applyCursor(nil)
     }
 
-    public func resetResizeCursorIfNeeded() {
-        if didSetResizeCursor {
-            NSCursor.arrow.set()
-            didSetResizeCursor = false
-        }
+    public func cancelActiveGesture() {
+        let effects = PointerGestureMachine.reduce(gesture: &gesture, event: .cancel)
+        _ = execute(effects)
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        let local = convert(event.locationInWindow, from: nil)
+        let effects = PointerGestureMachine.reduce(
+            gesture: &gesture,
+            event: .mouseMoved(
+                localPoint: PointerPoint(x: Double(local.x), y: Double(local.y)),
+                context: makeHitContext()
+            )
+        )
+        _ = execute(effects)
     }
 
     public override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        if activeResizeEdges.isEmpty {
-            resetResizeCursorIfNeeded()
-        }
+        let effects = PointerGestureMachine.reduce(gesture: &gesture, event: .mouseExited)
+        _ = execute(effects)
     }
 
     public override func mouseDown(with event: NSEvent) {
-        if event.type == .leftMouseDown {
-            // 1. Collapsed Edge Pill screen-space drag / tap
-            if isEdgePillDraggable?() == true, let window {
-                dragStartMouse = NSEvent.mouseLocation
-                dragStartOrigin = window.frame.origin
-                didExceedDragThreshold = false
+        if event.type == .leftMouseDown, let window {
+            let local = convert(event.locationInWindow, from: nil)
+            let screen = NSEvent.mouseLocation
+            let wf = window.frame
+            let effects = PointerGestureMachine.reduce(
+                gesture: &gesture,
+                event: .mouseDown(
+                    localPoint: PointerPoint(x: Double(local.x), y: Double(local.y)),
+                    screenPoint: PointerPoint(x: Double(screen.x), y: Double(screen.y)),
+                    windowFrame: PointerRect(
+                        x: Double(wf.origin.x),
+                        y: Double(wf.origin.y),
+                        width: Double(wf.size.width),
+                        height: Double(wf.size.height)
+                    ),
+                    context: makeHitContext()
+                )
+            )
+            if execute(effects) {
                 return
-            }
-
-            // 2. Expanded Workbench borderless edge / corner resize
-            if isWorkbenchResizable?() == true, let window {
-                let local = convert(event.locationInWindow, from: nil)
-                let edges = resizeEdges(at: local)
-                if !edges.isEmpty {
-                    activeResizeEdges = edges
-                    resizeStartMouse = NSEvent.mouseLocation
-                    resizeStartFrame = window.frame
-                    onResizeStateChanged?(true)
-                    updateCursor(for: edges)
-                    return
-                }
             }
         }
         super.mouseDown(with: event)
     }
 
     public override func mouseDragged(with event: NSEvent) {
-        // 1. Edge Pill dragging
-        if let startMouse = dragStartMouse, let startOrigin = dragStartOrigin, let window {
+        if let window {
             let current = NSEvent.mouseLocation
-            let dx = current.x - startMouse.x
-            let dy = current.y - startMouse.y
-            if !didExceedDragThreshold, hypot(dx, dy) >= 4.0 {
-                didExceedDragThreshold = true
-            }
-            if didExceedDragThreshold {
-                window.setFrameOrigin(NSPoint(
-                    x: (startOrigin.x + dx).rounded(),
-                    y: (startOrigin.y + dy).rounded()
-                ))
-            }
-            return
-        }
-
-        // 2. Expanded Workbench live edge/corner resize
-        if !activeResizeEdges.isEmpty,
-           let startMouse = resizeStartMouse,
-           let startFrame = resizeStartFrame,
-           let window {
-            let current = NSEvent.mouseLocation
-            let dx = current.x - startMouse.x
-            let dy = current.y - startMouse.y
             let minSize = window.minSize
             let maxSize = window.maxSize
-
-            var newFrame = startFrame
-
-            if activeResizeEdges.contains(.right) {
-                let targetW = min(max(startFrame.width + dx, minSize.width), maxSize.width)
-                newFrame.size.width = targetW.rounded()
-            } else if activeResizeEdges.contains(.left) {
-                let targetW = min(max(startFrame.width - dx, minSize.width), maxSize.width)
-                let deltaW = targetW - startFrame.width
-                newFrame.origin.x = (startFrame.origin.x - deltaW).rounded()
-                newFrame.size.width = targetW.rounded()
+            let effects = PointerGestureMachine.reduce(
+                gesture: &gesture,
+                event: .mouseDragged(
+                    screenPoint: PointerPoint(x: Double(current.x), y: Double(current.y)),
+                    minSize: PointerSize(width: Double(minSize.width), height: Double(minSize.height)),
+                    maxSize: PointerSize(width: Double(maxSize.width), height: Double(maxSize.height)),
+                    dragThreshold: dragThreshold
+                )
+            )
+            if execute(effects) {
+                return
             }
-
-            if activeResizeEdges.contains(.top) {
-                let targetH = min(max(startFrame.height + dy, minSize.height), maxSize.height)
-                newFrame.size.height = targetH.rounded()
-            } else if activeResizeEdges.contains(.bottom) {
-                let targetH = min(max(startFrame.height - dy, minSize.height), maxSize.height)
-                let deltaH = targetH - startFrame.height
-                newFrame.origin.y = (startFrame.origin.y - deltaH).rounded()
-                newFrame.size.height = targetH.rounded()
-            }
-
-            window.setFrame(newFrame, display: true)
-            return
         }
-
         super.mouseDragged(with: event)
     }
 
     public override func mouseUp(with event: NSEvent) {
-        if dragStartMouse != nil {
-            let dragged = didExceedDragThreshold
-            dragStartMouse = nil
-            dragStartOrigin = nil
-            didExceedDragThreshold = false
-            if dragged {
-                onEdgePillDragEnded?()
-            } else {
-                onEdgePillTapped?()
-            }
+        let size = window?.frame.size ?? bounds.size
+        let effects = PointerGestureMachine.reduce(
+            gesture: &gesture,
+            event: .mouseUp(currentWindowSize: PointerSize(width: Double(size.width), height: Double(size.height)))
+        )
+        if execute(effects) {
             return
         }
-
-        if !activeResizeEdges.isEmpty {
-            activeResizeEdges = []
-            resizeStartMouse = nil
-            resizeStartFrame = nil
-            onResizeStateChanged?(false)
-            if didSetResizeCursor {
-                NSCursor.arrow.set()
-                didSetResizeCursor = false
-            }
-            if let window {
-                onWorkbenchResized?(window.frame.size)
-            }
-            return
-        }
-
         super.mouseUp(with: event)
     }
 
-    private func resizeEdges(at point: NSPoint) -> HUDResizeEdges {
-        guard isWorkbenchResizable?() == true else { return [] }
-        let b = bounds
-        guard b.width > 40, b.height > 40 else { return [] }
-
-        // Generous bottom-right & bottom-left corner grab zones
-        let nearLeft = point.x <= resizeHitInset
-        let nearRight = point.x >= b.width - resizeHitInset
-        let nearBottom = point.y <= resizeHitInset
-        let nearTop = (allowTopEdgeResize?() == true) && (point.y >= b.height - resizeHitInset)
-
-        let inBottomRightCorner = point.x >= b.width - cornerHitInset && point.y <= cornerHitInset
-        let inBottomLeftCorner = point.x <= cornerHitInset && point.y <= cornerHitInset
-
-        var edges: HUDResizeEdges = []
-        if inBottomRightCorner {
-            edges.insert([.right, .bottom])
-            return edges
-        }
-        if inBottomLeftCorner {
-            edges.insert([.left, .bottom])
-            return edges
-        }
-        if nearLeft { edges.insert(.left) }
-        if nearRight { edges.insert(.right) }
-        if nearBottom { edges.insert(.bottom) }
-        if nearTop { edges.insert(.top) }
-        return edges
+    private func makeHitContext() -> PointerHitContext {
+        PointerHitContext(
+            isEdgePillDraggable: isEdgePillDraggable?() == true,
+            isWorkbenchResizable: isWorkbenchResizable?() == true,
+            allowTopEdgeResize: allowTopEdgeResize?() == true,
+            boundsSize: PointerSize(width: Double(bounds.width), height: Double(bounds.height)),
+            resizeHitInset: resizeHitInset,
+            cornerHitInset: cornerHitInset,
+            dragThreshold: dragThreshold
+        )
     }
 
-    private func updateCursor(for edges: HUDResizeEdges) {
-        if edges.isEmpty {
-            if didSetResizeCursor {
-                NSCursor.arrow.set()
-                didSetResizeCursor = false
+    @discardableResult
+    private func execute(_ effects: [PointerEffect]) -> Bool {
+        var consumed = false
+        for effect in effects {
+            switch effect {
+            case .consumeEvent:
+                consumed = true
+            case .setWindowOrigin(let origin):
+                window?.setFrameOrigin(NSPoint(x: origin.x, y: origin.y))
+            case .setWindowFrame(let rect):
+                window?.setFrame(
+                    NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height),
+                    display: true
+                )
+            case .setCursor(let cursor):
+                applyCursor(cursor)
+            case .notifyResizeStateChanged(let resizing):
+                onResizeStateChanged?(resizing)
+            case .notifyPillTapped:
+                onEdgePillTapped?()
+            case .notifyPillDragEnded:
+                onEdgePillDragEnded?()
+            case .notifyWorkbenchResized(let size):
+                onWorkbenchResized?(NSSize(width: size.width, height: size.height))
             }
+        }
+        return consumed
+    }
+
+    private var resizeCursorOwner: String { "hud-panel-resize" }
+
+    private func applyCursor(_ next: PointerCursorKind?) {
+        guard pushedResizeCursor != next else { return }
+        guard let next else {
+            HUDCursorStack.clear(owner: resizeCursorOwner)
+            pushedResizeCursor = nil
             return
         }
-        let horizontal = edges.contains(.left) || edges.contains(.right)
-        let vertical = edges.contains(.top) || edges.contains(.bottom)
-        if horizontal && vertical {
-            NSCursor.crosshair.set()
-        } else if horizontal {
-            NSCursor.resizeLeftRight.set()
-        } else if vertical {
-            NSCursor.resizeUpDown.set()
+        let cursor: NSCursor
+        switch next {
+        case .resizeLeftRight:
+            cursor = .resizeLeftRight
+        case .resizeUpDown:
+            cursor = .resizeUpDown
+        case .resizeDiagonal:
+            cursor = .crosshair
         }
-        didSetResizeCursor = true
+        HUDCursorStack.set(cursor, owner: resizeCursorOwner)
+        pushedResizeCursor = next
     }
 }
 
@@ -313,12 +261,10 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     private let hostingView: FirstMouseHostingView<HUDRootContainerView>
 
     private var hoverExpandTask: Task<Void, Never>?
+    private var isApplyingImmediateFrame: Bool = false
     nonisolated(unsafe) private var globalMouseMonitor: Any?
     nonisolated(unsafe) private var localKeyMonitor: Any?
     nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
-    private var isModalOpen: Bool = false
-    private var isLiveResizing: Bool = false
-    private var isProgrammaticFrameUpdate: Bool = false
 
     public init(store: HUDStore) {
         self.store = store
@@ -403,7 +349,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             self?.store.presentationMode == .edgePill
         }
         self.hostingView.onResizeStateChanged = { [weak self] resizing in
-            self?.isLiveResizing = resizing
+            self?.store.dispatchPresentation(.liveResizeChanged(resizing))
         }
         self.hostingView.onWorkbenchResized = { [weak self] newSize in
             guard let self, self.store.isExpanded else { return }
@@ -430,6 +376,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
     public func teardown() {
         hoverExpandTask?.cancel()
         hoverExpandTask = nil
+        hostingView.cancelActiveGesture()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
             self.screenObserver = nil
@@ -439,74 +386,96 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
 
     public func show() {
         updateMetricsForTargetScreen()
-        updatePanelFrame(animated: false)
+        applyPanelFrame(animated: false, generation: nil)
         panel.orderFrontRegardless()
     }
 
     /// Lowers the HUD panel level temporarily while a system modal (`NSOpenPanel`) is active
     /// so the file picker always appears cleanly in front of the HUD.
     public func setModalSuppressed(_ suppressed: Bool) {
-        isModalOpen = suppressed
         panel.level = suppressed ? .floating : .statusBar
     }
 
     // MARK: NSWindowDelegate
 
     public func windowWillStartLiveResize(_ notification: Notification) {
-        isLiveResizing = true
+        store.dispatchPresentation(.liveResizeChanged(true))
     }
 
     public func windowDidEndLiveResize(_ notification: Notification) {
-        isLiveResizing = false
+        store.dispatchPresentation(.liveResizeChanged(false))
         if store.isExpanded {
             store.setWorkbenchSize(panel.frame.size)
         }
     }
 
     public func windowDidResize(_ notification: Notification) {
-        guard store.isExpanded, !isProgrammaticFrameUpdate else { return }
+        guard store.isExpanded,
+              !store.presentationState.isProgrammaticFrameUpdate,
+              !isApplyingImmediateFrame else {
+            return
+        }
         store.setWorkbenchSize(panel.frame.size)
     }
 
     // MARK: Store Wiring
 
     private func bindStoreCallbacks() {
-        store.onPresentationModeChanged = { [weak self] _ in
-            guard let self else { return }
-            self.hoverExpandTask?.cancel()
-            self.updateMetricsForTargetScreen()
-            self.updatePanelResizability(expanded: self.store.isExpanded)
-            self.updatePanelFrame(animated: true)
-        }
-
-        store.onExpansionChanged = { [weak self] expanded in
-            guard let self else { return }
-            self.hoverExpandTask?.cancel()
-            self.panel.allowKeyFocus = expanded
-            self.updateMetricsForTargetScreen()
-            self.updatePanelResizability(expanded: expanded)
-            self.updatePanelFrame(animated: true)
-            if expanded {
-                self.installInteractionMonitors()
-                self.panel.makeKeyAndOrderFront(nil)
-            } else {
-                self.isLiveResizing = false
-                self.removeInteractionMonitors()
-                self.panel.orderFrontRegardless()
-            }
+        store.onPresentationEffects = { [weak self] effects in
+            self?.executePresentationEffects(effects)
         }
 
         store.onEdgeAnchorChanged = { [weak self] _ in
-            self?.updatePanelFrame(animated: true)
+            self?.store.dispatchPresentation(.beginAnimation)
         }
 
         store.onNotchLayoutChanged = { [weak self] in
             guard let self, !self.store.isExpanded else { return }
-            self.updatePanelFrame(animated: true)
+            self.store.dispatchPresentation(.beginAnimation)
         }
+    }
 
-        store.onModalPresentationChanged = { [weak self] active in
-            self?.setModalSuppressed(active)
+    private func executePresentationEffects(_ effects: [PresentationEffect]) {
+        for effect in effects {
+            switch effect {
+            case .scheduleHoverExpand:
+                hoverExpandTask?.cancel()
+                hoverExpandTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, let self else { return }
+                    self.store.dispatchPresentation(.hoverDelayElapsed)
+                }
+
+            case .cancelHoverExpand:
+                hoverExpandTask?.cancel()
+                hoverExpandTask = nil
+
+            case .cancelActiveGesture:
+                hostingView.cancelActiveGesture()
+
+            case .updateKeyFocus(let allowKey):
+                panel.allowKeyFocus = allowKey
+                updateMetricsForTargetScreen()
+                updatePanelResizability(expanded: allowKey)
+                if allowKey {
+                    installInteractionMonitors()
+                    panel.makeKeyAndOrderFront(nil)
+                } else {
+                    removeInteractionMonitors()
+                    panel.orderFrontRegardless()
+                }
+
+            case .updatePanelFrame(let animated, let generation):
+                updateMetricsForTargetScreen()
+                updatePanelResizability(expanded: store.isExpanded)
+                applyPanelFrame(animated: animated, generation: generation)
+
+            case .setModalSuppressed(let suppressed):
+                setModalSuppressed(suppressed)
+
+            case .refreshSettingsStatus:
+                break
+            }
         }
     }
 
@@ -539,7 +508,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.updateMetricsForTargetScreen()
                 self.updatePanelResizability(expanded: self.store.isExpanded)
-                self.updatePanelFrame(animated: false)
+                self.applyPanelFrame(animated: false, generation: nil)
             }
         }
     }
@@ -557,8 +526,13 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func updatePanelFrame(animated: Bool) {
-        guard let screen = currentTargetScreen() else { return }
+    private func applyPanelFrame(animated: Bool, generation: Int?) {
+        guard let screen = currentTargetScreen() else {
+            if let generation {
+                store.dispatchPresentation(.animationCompleted(generation: generation))
+            }
+            return
+        }
         let target: NSRect
         if store.isExpanded {
             target = ScreenGeometry.expandedFrame(
@@ -578,36 +552,32 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             )
         }
 
-        isProgrammaticFrameUpdate = true
         if animated {
+            let capturedGeneration = generation
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.20
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 panel.animator().setFrame(target, display: true)
             }, completionHandler: { [weak self] in
                 Task { @MainActor in
-                    self?.isProgrammaticFrameUpdate = false
+                    guard let self, let capturedGeneration else { return }
+                    self.store.dispatchPresentation(.animationCompleted(generation: capturedGeneration))
                 }
             })
         } else {
+            isApplyingImmediateFrame = true
+            defer { isApplyingImmediateFrame = false }
             panel.setFrame(target, display: true)
-            isProgrammaticFrameUpdate = false
+            if let generation {
+                store.dispatchPresentation(.animationCompleted(generation: generation))
+            }
         }
     }
 
-    // MARK: Notch Hover (150ms anti-jitter delay)
+    // MARK: Notch Hover (150ms anti-jitter delay via HUDPresentationMachine)
 
     private func handleNotchHover(_ hovering: Bool) {
-        if store.isHovered != hovering {
-            store.isHovered = hovering
-        }
-        hoverExpandTask?.cancel()
-        guard store.presentationMode == .notch, hovering, !store.isExpanded else { return }
-        hoverExpandTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled, let self, self.store.isHovered, !self.store.isExpanded else { return }
-            self.store.expand()
-        }
+        store.dispatchPresentation(.hoverChanged(hovering))
     }
 
     // MARK: Edge Pill Magnetic Snap (AppKit screen-space drag completes here)
@@ -621,7 +591,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
         if store.edgeAnchor != anchor {
             store.setEdgeAnchor(anchor)
         } else {
-            updatePanelFrame(animated: true)
+            store.dispatchPresentation(.beginAnimation)
         }
     }
 
@@ -647,34 +617,31 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self,
-                      self.store.isExpanded,
-                      !self.store.isSettingsOpen,
-                      !self.isModalOpen,
-                      !self.isLiveResizing else {
-                    return
-                }
+                guard let self else { return }
                 let clickPoint = NSEvent.mouseLocation
                 if !self.isClickInsideOwnWindows(clickPoint) {
-                    self.store.collapse()
+                    self.store.dispatchPresentation(.outsideClick)
                 }
             }
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape
-                Task { @MainActor in
-                    guard let self else { return }
-                    if self.store.isSettingsOpen {
-                        self.store.isSettingsOpen = false
-                    } else if self.store.isExpanded {
-                        self.store.collapse()
-                    }
-                }
-                return nil
+            let relevantModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard event.keyCode == 53, relevantModifiers.isEmpty, Thread.isMainThread else {
+                return event
             }
-            return event
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self else { return false }
+                let inTextField = Self.isEditableTextResponder(self.panel.firstResponder)
+                    || Self.isEditableTextResponder(NSApp.keyWindow?.firstResponder)
+                return self.store.handleEscapeKey(inTextField: inTextField)
+            }
+            return consumed ? nil : event
         }
+    }
+
+    private static func isEditableTextResponder(_ responder: NSResponder?) -> Bool {
+        (responder as? NSTextView)?.isEditable == true
     }
 
     private func removeInteractionMonitors() {

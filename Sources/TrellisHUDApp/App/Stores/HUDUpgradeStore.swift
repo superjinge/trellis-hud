@@ -21,12 +21,21 @@ public final class HUDUpgradeStore {
     public var specCheckResult: ActionResult?
 
     private let provider: HUDDataProvider
+    private var specCheckTask: Task<Void, Never>?
+    private var upgradeTask: Task<Void, Never>?
+    private var batchUpgradeTask: Task<Void, Never>?
+    private var specCheckGeneration: Int = 0
+    private var upgradeGeneration: Int = 0
 
     var l10n: @MainActor () -> L10n = { L10n(language: .system) }
     var onToast: (@MainActor (String, Bool) -> Void)?
     var onRefreshAll: (@MainActor (Bool) -> Void)?
     var onSpecsAndGitUpdated: (@MainActor (String, String?, [SpecDocument], GitStatusSnapshot?) -> Void)?
     var onSpecsReplaced: (@MainActor ([SpecDocument]) -> Void)?
+    var beginMutation: (@MainActor (ProjectScopedMutationState.MutationRequest) -> Int?)?
+    var finishMutation: (@MainActor (Int) -> Void)?
+    var onCloseUpgradePopover: (@MainActor () -> Void)?
+    var onToggleUpgradePopover: (@MainActor () -> Void)?
     var getProjects: @MainActor () -> [ProjectInfo] = { [] }
     var getSelectedProject: @MainActor () -> ProjectInfo? = { nil }
     var getSelectedTaskWorktreePath: @MainActor () -> String? = { nil }
@@ -39,9 +48,27 @@ public final class HUDUpgradeStore {
     }
 
     public func resetForProjectChange() {
+        specCheckGeneration += 1
+        upgradeGeneration += 1
+        specCheckTask?.cancel()
+        specCheckTask = nil
+        upgradeTask?.cancel()
+        upgradeTask = nil
+        isRunningSpecCheck = false
+        isRunningUpgradeAction = false
         specCheckResult = nil
         upgradeActionResult = nil
-        isUpgradePopoverOpen = false
+        if let onCloseUpgradePopover {
+            onCloseUpgradePopover()
+        } else {
+            isUpgradePopoverOpen = false
+        }
+    }
+
+    public func resetBatchUpgrade() {
+        guard !isRunningBatchUpgrade else { return }
+        batchUpdateItems = []
+        inspectedBatchProjectPath = nil
     }
 
     // MARK: Derived Version Drift & Batch Selection State
@@ -111,19 +138,43 @@ public final class HUDUpgradeStore {
             onToast?(l10n().t("Select a Trellis project first", "请先选择一个 Trellis 项目"), true)
             return
         }
+        let mutationGen: Int?
+        if let beginMutation {
+            guard let acquired = beginMutation(.specCheck(projectPath: projectPath)) else { return }
+            mutationGen = acquired
+        } else {
+            mutationGen = nil
+        }
+
+        specCheckTask?.cancel()
+        specCheckGeneration += 1
+        let gen = specCheckGeneration
+        specCheckResult = nil
         isRunningSpecCheck = true
         let currentProvider = provider
         let specRefs = getActiveSpecRefs()
         let gitPath = getSelectedTaskWorktreePath()
-        Task { [weak self] in
+        specCheckTask = Task { [weak self] in
             let result = await currentProvider.runSpecCheck(projectPath)
-            let refreshedSpecsAndGit = await Task.detached(priority: .userInitiated) {
-                currentProvider.scanSpecsAndGit(projectPath, gitPath, specRefs)
-            }.value
+            let refreshedSpecsAndGit: ([SpecDocument], GitStatusSnapshot?)?
+            if !Task.isCancelled {
+                refreshedSpecsAndGit = await Task.detached(priority: .userInitiated) {
+                    currentProvider.scanSpecsAndGit(projectPath, gitPath, specRefs)
+                }.value
+            } else {
+                refreshedSpecsAndGit = nil
+            }
             guard let self else { return }
+            if let mutationGen {
+                self.finishMutation?(mutationGen)
+            }
+            guard !Task.isCancelled, self.specCheckGeneration == gen else { return }
             self.isRunningSpecCheck = false
+            self.specCheckTask = nil
             guard self.getSelectedProject()?.path == projectPath else { return }
-            self.onSpecsAndGitUpdated?(projectPath, gitPath, refreshedSpecsAndGit.0, refreshedSpecsAndGit.1)
+            if let refreshedSpecsAndGit {
+                self.onSpecsAndGitUpdated?(projectPath, gitPath, refreshedSpecsAndGit.0, refreshedSpecsAndGit.1)
+            }
             self.specCheckResult = result
             if !result.success {
                 let firstLine = (result.message.isEmpty ? result.stderr : result.message)
@@ -205,12 +256,28 @@ public final class HUDUpgradeStore {
         }
         let projectPath = project.path
         let projectName = project.name
+        let mutationGen: Int?
+        if let beginMutation {
+            guard let acquired = beginMutation(.singleUpgrade(mode, projectPath: projectPath)) else { return }
+            mutationGen = acquired
+        } else {
+            mutationGen = nil
+        }
+
+        upgradeTask?.cancel()
+        upgradeGeneration += 1
+        let gen = upgradeGeneration
         isRunningUpgradeAction = true
         let currentProvider = provider
-        Task { [weak self] in
+        upgradeTask = Task { [weak self] in
             let result = await currentProvider.runProjectUpdate(projectPath, mode)
             guard let self else { return }
+            if let mutationGen {
+                self.finishMutation?(mutationGen)
+            }
+            guard !Task.isCancelled, self.upgradeGeneration == gen else { return }
             self.isRunningUpgradeAction = false
+            self.upgradeTask = nil
             guard self.getSelectedProject()?.path == projectPath else { return }
             self.upgradeActionResult = result
             if result.success {
@@ -249,8 +316,17 @@ public final class HUDUpgradeStore {
     }
 
     public func openUpgradePopover() {
+        if !isRunningBatchUpgrade,
+           !batchUpdateItems.isEmpty,
+           batchUpdateItems.allSatisfy({ $0.state == .succeededClean && $0.conflictPaths.isEmpty }) {
+            resetBatchUpgrade()
+        }
         upgradePopoverMode = selectedProjectNeedsUpdate ? .current : .batch
-        isUpgradePopoverOpen.toggle()
+        if let onToggleUpgradePopover {
+            onToggleUpgradePopover()
+        } else {
+            isUpgradePopoverOpen.toggle()
+        }
     }
 
     public func toggleBatchProjectSelection(_ projectPath: String) {
@@ -268,7 +344,15 @@ public final class HUDUpgradeStore {
             onToast?(l10n().t("Select at least one outdated workspace", "请至少勾选一个可升级工作区"), true)
             return
         }
+        let mutationGen: Int?
+        if let beginMutation {
+            guard let acquired = beginMutation(.batchUpgrade(projectPaths: targets.map(\.path))) else { return }
+            mutationGen = acquired
+        } else {
+            mutationGen = nil
+        }
 
+        batchUpgradeTask?.cancel()
         isRunningBatchUpgrade = true
         inspectedBatchProjectPath = nil
         batchUpdateItems = targets.map { project in
@@ -283,9 +367,10 @@ public final class HUDUpgradeStore {
         let mode: TrellisUpdateMode = createNew ? .safeCreateNew : .safeSkip
         let currentProvider = provider
 
-        Task { [weak self] in
+        batchUpgradeTask = Task { [weak self] in
             guard let self else { return }
             for idx in self.batchUpdateItems.indices {
+                guard !Task.isCancelled else { break }
                 let targetPath = self.batchUpdateItems[idx].projectPath
                 self.batchUpdateItems[idx].state = .running
 
@@ -303,7 +388,13 @@ public final class HUDUpgradeStore {
                 }
             }
 
+            if let mutationGen {
+                self.finishMutation?(mutationGen)
+            }
             self.isRunningBatchUpgrade = false
+            self.batchUpgradeTask = nil
+            guard !Task.isCancelled else { return }
+
             let succeeded = self.batchUpdateItems.filter {
                 $0.state == .succeededClean || $0.state == .succeededWithNewFiles
             }.count

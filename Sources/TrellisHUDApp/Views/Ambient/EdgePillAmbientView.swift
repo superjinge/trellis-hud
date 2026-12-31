@@ -9,9 +9,6 @@ import TrellisCore
 public struct EdgePillAmbientView: View {
     public let store: HUDStore
 
-    @State private var pulsePhase: Bool = false
-    @State private var breathingTask: Task<Void, Never>?
-
     public init(store: HUDStore) {
         self.store = store
     }
@@ -88,51 +85,19 @@ public struct EdgePillAmbientView: View {
             Divider()
             Button(loc.t("Refresh", "刷新")) { store.refreshAll(forceVersionProbe: true) }
         }
-        .onAppear {
-            syncBreathingAnimation()
-        }
-        .onDisappear {
-            stopBreathingAnimation()
-        }
-        .onChange(of: isBreathing) { _, _ in
-            syncBreathingAnimation()
-        }
-    }
-
-    private func stopBreathingAnimation() {
-        breathingTask?.cancel()
-        breathingTask = nil
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            pulsePhase = false
-        }
-    }
-
-    private func syncBreathingAnimation() {
-        stopBreathingAnimation()
-        guard isBreathing else { return }
-        // Yield briefly after the non-animated reset so SwiftUI commits pulsePhase=false before repeatForever starts.
-        breathingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(20))
-            guard !Task.isCancelled, isBreathing else { return }
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                pulsePhase = true
-            }
-        }
     }
 
     private var statusDot: some View {
-        ZStack {
-            Circle()
-                .fill(statusColor.opacity(isBreathing ? (pulsePhase ? 0.38 : 0.12) : 0))
-                .frame(width: 13, height: 13)
-                .scaleEffect(isBreathing ? (pulsePhase ? 1.25 : 0.85) : 0.85)
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-        }
-        .frame(width: 13, height: 13)
+        StatusPulseIndicator(
+            color: statusColor,
+            isBreathing: isBreathing,
+            dotSize: 7,
+            haloSize: 13,
+            minHaloOpacity: 0.12,
+            maxHaloOpacity: 0.38,
+            minScale: 0.85,
+            maxScale: 1.25
+        )
     }
 
     private var isBreathing: Bool {

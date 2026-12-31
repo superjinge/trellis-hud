@@ -27,7 +27,6 @@ struct HistoryTabView: View {
         case memory(String)
     }
 
-    @State private var searchText: String = ""
     @State private var sourceFilter: SourceFilter = .all
     @State private var platformFilter: MemoryPlatform? = nil
     @State private var selection: HistorySelection? = nil
@@ -53,12 +52,11 @@ struct HistoryTabView: View {
             }
         }
         .onAppear {
-            if searchText != store.historyQuery {
-                searchText = store.historyQuery
-            }
             store.refreshHistoryIfNeeded()
             ensureValidSelection()
         }
+        .onChange(of: store.historyQuery) { _, _ in ensureValidSelection() }
+        .onChange(of: platformFilter) { _, _ in ensureValidSelection() }
         .onChange(of: store.archivedTasks) { _, _ in ensureValidSelection() }
         .onChange(of: store.journals) { _, _ in ensureValidSelection() }
         .onChange(of: store.memorySessions) { _, _ in ensureValidSelection() }
@@ -67,7 +65,12 @@ struct HistoryTabView: View {
     // MARK: - Search + Source + Platform Filter Bar
 
     private func filterHeader(l10n: L10n) -> some View {
-        VStack(spacing: 7) {
+        let queryBinding = Binding<String>(
+            get: { store.historyQuery },
+            set: { store.searchHistory($0) }
+        )
+
+        return VStack(spacing: 7) {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -75,16 +78,12 @@ struct HistoryTabView: View {
                         .foregroundStyle(.secondary)
                     TextField(
                         l10n.t("Search…", "搜索…"),
-                        text: $searchText
+                        text: queryBinding
                     )
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
-                    .onChange(of: searchText) { _, newValue in
-                        store.searchHistory(newValue)
-                    }
-                    if !searchText.isEmpty {
+                    if !store.historyQuery.isEmpty {
                         Button {
-                            searchText = ""
                             store.searchHistory("")
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -194,7 +193,7 @@ struct HistoryTabView: View {
     // MARK: - Filtered Collections
 
     private var normalizedQuery: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        store.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private var filteredArchived: [TaskSnapshot] {
@@ -568,6 +567,7 @@ struct HistoryTabView: View {
                     MarkdownRendererView(
                         markdown: journal.content.isEmpty ? journal.preview : journal.content,
                         isChinese: l10n.isChinese,
+                        linkContextId: journal.filePath,
                         onOpenURL: { url in
                             store.handleMarkdownLink(
                                 url,
@@ -730,6 +730,7 @@ private struct ArchivedTaskPreviewPane: View {
                         MarkdownRendererView(
                             markdown: loadedContent,
                             isChinese: l10n.isChinese,
+                            linkContextId: baseFilePath,
                             onOpenURL: { url in
                                 store.handleMarkdownLink(
                                     url,
@@ -748,7 +749,10 @@ private struct ArchivedTaskPreviewPane: View {
             }
         }
         .task(id: selectedChoice) {
-            guard case .document(let relPath) = selectedChoice else { return }
+            guard case .document(let relPath) = selectedChoice else {
+                isLoading = false
+                return
+            }
             isLoading = true
             let content = await store.loadDocument(for: task, relativePath: relPath)
             guard !Task.isCancelled else { return }
@@ -833,6 +837,7 @@ private struct ArchivedTaskPreviewPane: View {
             MarkdownRendererView(
                 markdown: task.record.description,
                 isChinese: l10n.isChinese,
+                linkContextId: "\(task.taskDirectoryPath)::desc",
                 onOpenURL: linkHandler
             )
             .equatable()
@@ -842,6 +847,7 @@ private struct ArchivedTaskPreviewPane: View {
                 MarkdownRendererView(
                     markdown: task.excerpt,
                     isChinese: l10n.isChinese,
+                    linkContextId: "\(task.taskDirectoryPath)::excerpt",
                     onOpenURL: linkHandler
                 )
                 .equatable()
@@ -874,6 +880,7 @@ private struct ArchivedTaskPreviewPane: View {
                 MarkdownRendererView(
                     markdown: task.record.notes,
                     isChinese: l10n.isChinese,
+                    linkContextId: "\(task.taskDirectoryPath)::notes",
                     onOpenURL: linkHandler
                 )
                 .equatable()
@@ -1027,6 +1034,7 @@ private struct MemorySessionPreviewPane: View {
                                 MarkdownRendererView(
                                     markdown: excerpt.snippet,
                                     isChinese: l10n.isChinese,
+                                    linkContextId: session.filePath.isEmpty ? session.id : session.filePath,
                                     onOpenURL: { url in
                                         store.handleMarkdownLink(
                                             url,
@@ -1052,13 +1060,18 @@ private struct MemorySessionPreviewPane: View {
                 .padding(14)
             }
         }
-        .task(id: "\(session.id)|\(session.filePath)|\(hasSearchQuery)") {
+        .task(id: "\(session.id)|\(session.filePath)") {
             showMatchesOnly = hasSearchQuery && !session.excerpts.isEmpty
             isLoading = true
             let turns = await store.loadMemorySession(for: session)
             guard !Task.isCancelled else { return }
             transcriptTurns = turns
             isLoading = false
+        }
+        .onChange(of: hasSearchQuery) { _, newValue in
+            if !newValue {
+                showMatchesOnly = false
+            }
         }
     }
 }

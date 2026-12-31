@@ -21,6 +21,9 @@ struct DocsSpecTabView: View {
                 projectSpecsView(l10n: l10n)
             }
         }
+        .onChange(of: store.workspace.specDeepLinkGeneration) { _, _ in
+            specFilterQuery = ""
+        }
     }
 
     // MARK: - Segmented Header
@@ -103,7 +106,7 @@ struct DocsSpecTabView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(store.isRunningSpecCheck || store.selectedProject == nil)
+                    .disabled(store.isAnyMutationRunning || store.selectedProject == nil)
                     .help(l10n.t(
                         "Run task.py spec-check --drift for sizes, broken links, orphans, dead globs, and spec drift (falls back on older task.py)",
                         "运行 task.py spec-check --drift 检查体积预算、断链、孤儿文档、死 glob 与规范漂移（旧版 task.py 自动降级兼容）"
@@ -180,6 +183,13 @@ struct DocsSpecTabView: View {
                         ProgressView()
                             .controlSize(.small)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if store.workspace.isSelectedDocMissing {
+                        EmptyStatePlaceholder(
+                            systemImage: "doc.badge.exclamationmark",
+                            title: l10n.t("Document Not Found", "文档不存在"),
+                            subtitle: store.selectedDocPath
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         let baseFilePath: String? = store.selectedDocPath.map {
                             URL(fileURLWithPath: task.taskDirectoryPath).appendingPathComponent($0).path
@@ -188,6 +198,7 @@ struct DocsSpecTabView: View {
                             MarkdownRendererView(
                                 markdown: store.selectedDocContent,
                                 isChinese: l10n.isChinese,
+                                linkContextId: baseFilePath,
                                 onOpenURL: { url in
                                     store.handleMarkdownLink(
                                         url,
@@ -307,6 +318,7 @@ struct DocsSpecTabView: View {
                             isWorkspaceRoot: pkg == rootLabel,
                             specs: pkgSpecs,
                             selectedRelativePath: store.selectedSpec?.relativePath,
+                            deepLinkGeneration: store.workspace.specDeepLinkGeneration,
                             onSelect: { store.selectSpec($0) }
                         )
                     }
@@ -455,6 +467,7 @@ struct DocsSpecTabView: View {
                             markdown: spec.content,
                             isChinese: l10n.isChinese,
                             hiddenFrontmatterKeys: spec.pathGlobs.isEmpty ? [] : ["paths"],
+                            linkContextId: spec.absolutePath,
                             onOpenURL: { url in
                                 store.handleMarkdownLink(
                                     url,
@@ -577,6 +590,7 @@ private struct SpecPackageNode: View {
     let isWorkspaceRoot: Bool
     let specs: [SpecDocument]
     let selectedRelativePath: String?
+    let deepLinkGeneration: Int
     let onSelect: (String) -> Void
     @State private var isExpanded = true
 
@@ -594,6 +608,7 @@ private struct SpecPackageNode: View {
                         layerName: layer,
                         specs: (byLayer[layer] ?? []).sorted { $0.name < $1.name },
                         selectedRelativePath: selectedRelativePath,
+                        deepLinkGeneration: deepLinkGeneration,
                         onSelect: onSelect
                     )
                 }
@@ -615,6 +630,12 @@ private struct SpecPackageNode: View {
             }
             .contentShape(Rectangle())
         }
+        .onChange(of: deepLinkGeneration) { _, _ in
+            if let selected = selectedRelativePath,
+               specs.contains(where: { $0.relativePath == selected }) {
+                isExpanded = true
+            }
+        }
     }
 }
 
@@ -622,6 +643,7 @@ private struct SpecLayerNode: View {
     let layerName: String
     let specs: [SpecDocument]
     let selectedRelativePath: String?
+    let deepLinkGeneration: Int
     let onSelect: (String) -> Void
     @State private var isExpanded = true
 
@@ -692,6 +714,12 @@ private struct SpecLayerNode: View {
                     .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
+        }
+        .onChange(of: deepLinkGeneration) { _, _ in
+            if let selected = selectedRelativePath,
+               specs.contains(where: { $0.relativePath == selected }) {
+                isExpanded = true
+            }
         }
     }
 

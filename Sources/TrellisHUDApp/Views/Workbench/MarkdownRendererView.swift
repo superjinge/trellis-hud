@@ -647,6 +647,7 @@ struct MarkdownRendererView: View, Equatable {
     var collapseSectionsByDefault: Bool = false
     var isChinese: Bool = false
     var hiddenFrontmatterKeys: Set<String> = []
+    var linkContextId: String? = nil
     var onOpenURL: ((URL) -> Bool)? = nil
 
     nonisolated static func == (lhs: MarkdownRendererView, rhs: MarkdownRendererView) -> Bool {
@@ -654,6 +655,7 @@ struct MarkdownRendererView: View, Equatable {
             && lhs.collapseSectionsByDefault == rhs.collapseSectionsByDefault
             && lhs.isChinese == rhs.isChinese
             && lhs.hiddenFrontmatterKeys == rhs.hiddenFrontmatterKeys
+            && lhs.linkContextId == rhs.linkContextId
     }
 
     var body: some View {
@@ -971,6 +973,7 @@ struct MarkdownCodeBlockView: View {
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
+            copied = false
         }
     }
 

@@ -18,6 +18,7 @@ public final class HUDHistoryStore {
     private var historyLoadedForProject: String?
     private var historyDirty: Bool = true
 
+    var getSelectedProjectPath: @MainActor () -> String? = { nil }
     var onArchivedTasksLoaded: (@MainActor (String?, [TaskSnapshot]) -> Void)?
 
     public init(provider: HUDDataProvider) {
@@ -31,8 +32,11 @@ public final class HUDHistoryStore {
     public func resetForProjectChange() {
         historyTask?.cancel()
         searchTask?.cancel()
+        historyTask = nil
+        searchTask = nil
         journals = []
         memorySessions = []
+        completedMemoryQuery = ""
         historyDirty = true
         historyLoadedForProject = nil
         isLoadingHistory = false
@@ -53,6 +57,7 @@ public final class HUDHistoryStore {
         completedMemoryQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         historyLoadedForProject = projectPath
         historyDirty = false
+        isLoadingHistory = false
     }
 
     public func refreshHistoryIfNeeded(for projectPath: String?) {
@@ -62,6 +67,8 @@ public final class HUDHistoryStore {
 
     public func refreshHistory(for projectPath: String?) {
         historyTask?.cancel()
+        searchTask?.cancel()
+        searchTask = nil
         isLoadingHistory = true
         let currentProvider = provider
         let query = historyQuery
@@ -74,6 +81,10 @@ public final class HUDHistoryStore {
                 return (archived, journals, memory)
             }.value
             guard !Task.isCancelled, let self else { return }
+            guard self.getSelectedProjectPath() == projectPath else {
+                self.isLoadingHistory = false
+                return
+            }
 
             self.onArchivedTasksLoaded?(projectPath, result.0)
             self.applyLoadedSnapshot(
@@ -82,13 +93,17 @@ public final class HUDHistoryStore {
                 query: query,
                 projectPath: projectPath
             )
-            self.isLoadingHistory = false
         }
     }
 
     public func searchHistory(_ query: String, projectPath: String?) {
         historyQuery = query
         searchTask?.cancel()
+        if historyTask != nil {
+            historyTask?.cancel()
+            historyTask = nil
+            isLoadingHistory = false
+        }
         let currentProvider = provider
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(160))
@@ -97,6 +112,7 @@ public final class HUDHistoryStore {
                 currentProvider.searchMemory(query, projectPath)
             }.value
             guard !Task.isCancelled, let self else { return }
+            guard self.getSelectedProjectPath() == projectPath else { return }
             if self.memorySessions != results {
                 self.memorySessions = results
             }

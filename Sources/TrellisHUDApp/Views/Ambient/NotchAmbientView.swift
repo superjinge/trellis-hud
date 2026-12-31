@@ -10,9 +10,6 @@ public struct NotchAmbientView: View {
     public let onHoverChanged: (Bool) -> Void
     public let onTap: () -> Void
 
-    @State private var pulsePhase: Bool = false
-    @State private var breathingTask: Task<Void, Never>?
-
     public init(
         store: HUDStore,
         metrics: ScreenGeometry.NotchMetrics,
@@ -29,45 +26,13 @@ public struct NotchAmbientView: View {
 
     public var body: some View {
         hardwareNotchLayout
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            onHoverChanged(hovering)
-        }
-        .onTapGesture {
-            onTap()
-        }
-        .onAppear {
-            syncBreathingAnimation()
-        }
-        .onDisappear {
-            stopBreathingAnimation()
-        }
-        .onChange(of: isBreathing) { _, _ in
-            syncBreathingAnimation()
-        }
-    }
-
-    private func stopBreathingAnimation() {
-        breathingTask?.cancel()
-        breathingTask = nil
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            pulsePhase = false
-        }
-    }
-
-    private func syncBreathingAnimation() {
-        stopBreathingAnimation()
-        guard isBreathing else { return }
-        // Yield briefly after the non-animated reset so SwiftUI commits pulsePhase=false before repeatForever starts.
-        breathingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(20))
-            guard !Task.isCancelled, isBreathing else { return }
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                pulsePhase = true
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                onHoverChanged(hovering)
             }
-        }
+            .onTapGesture {
+                onTap()
+            }
     }
 
     // MARK: Hardware Notch Ears Layout
@@ -131,16 +96,16 @@ public struct NotchAmbientView: View {
     // MARK: Subcomponents
 
     private var statusDot: some View {
-        ZStack {
-            Circle()
-                .fill(statusColor.opacity(isBreathing ? (pulsePhase ? 0.42 : 0.12) : 0))
-                .frame(width: 12, height: 12)
-                .scaleEffect(isBreathing ? (pulsePhase ? 1.2 : 0.85) : 0.85)
-            Circle()
-                .fill(statusColor)
-                .frame(width: 6.5, height: 6.5)
-        }
-        .frame(width: 12, height: 12)
+        StatusPulseIndicator(
+            color: statusColor,
+            isBreathing: isBreathing,
+            dotSize: 6.5,
+            haloSize: 12,
+            minHaloOpacity: 0.12,
+            maxHaloOpacity: 0.42,
+            minScale: 0.85,
+            maxScale: 1.2
+        )
     }
 
     private var attentionPill: some View {

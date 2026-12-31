@@ -18,9 +18,30 @@ public final class HUDStore {
     // MARK: Presentation & Window State
 
     public var config: HUDConfig
-    public var isExpanded: Bool = false
-    public var isHovered: Bool = false
-    public var isSettingsOpen: Bool = false
+    public private(set) var presentationState: PresentationState
+    public private(set) var mutationState = ProjectScopedMutationState()
+    public var showActionOutput: Bool = false
+    public private(set) var lastActionGeneration: Int = 0
+    public var isAnyMutationRunning: Bool { mutationState.active != .idle }
+
+    public var isExpanded: Bool {
+        get { presentationState.isExpanded }
+        set { dispatchPresentation(newValue ? .expandRequested : .collapseRequested) }
+    }
+    public var isHovered: Bool {
+        get { presentationState.isHovered }
+        set { dispatchPresentation(.hoverChanged(newValue)) }
+    }
+    public var isSettingsOpen: Bool {
+        get { presentationState.isSettingsOpen }
+        set {
+            if newValue {
+                dispatchPresentation(.setOverlay(.settings))
+            } else if presentationState.activeOverlay == .settings {
+                dispatchPresentation(.setOverlay(nil))
+            }
+        }
+    }
     public var selectedTab: WorkbenchTab = .flow
     public var docsSubMode: DocsSubMode = .taskDocs
     public var showMenuBarIcon: Bool
@@ -48,6 +69,7 @@ public final class HUDStore {
 
     // MARK: App Shell Callbacks (wired by AppDelegate / HUDPanelController)
 
+    public var onPresentationEffects: (([PresentationEffect]) -> Void)?
     public var onPresentationModeChanged: ((PresentationMode) -> Void)?
     public var onExpansionChanged: ((Bool) -> Void)?
     public var onEdgeAnchorChanged: ((EdgeAnchor) -> Void)?
@@ -63,7 +85,10 @@ public final class HUDStore {
     // MARK: Internal State
 
     private let provider: HUDDataProvider
+    private var toastQueue = ToastQueueState()
     private var toastDismissTask: Task<Void, Never>?
+    private var launchAtLoginRefreshTask: Task<Void, Never>?
+    private var hookStatusRefreshTask: Task<Void, Never>?
 
     private static let showMenuBarIconDefaultsKey = "trellisHUD.showMenuBarIcon"
     private static let workbenchWidthDefaultsKey = "trellisHUD.workbenchWidth"
@@ -76,11 +101,15 @@ public final class HUDStore {
         self.provider = provider
         let loaded = provider.loadConfig()
         self.config = loaded
+        self.presentationState = PresentationState(presentationMode: loaded.presentationMode)
         self.workspace = HUDWorkspaceStore(provider: provider, initialProjectPath: loaded.selectedProjectPath)
         self.history = HUDHistoryStore(provider: provider)
         self.upgrade = HUDUpgradeStore(provider: provider)
         self.runtime = HUDRuntimeStore(provider: provider)
-        self.launchAtLoginStatus = LaunchAtLoginStatus(isSupported: false, isEnabled: loaded.launchAtLogin)
+        let bundleSupported = (Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            && Bundle.main.bundlePath.hasSuffix(".app")
+            && (Bundle.main.executablePath.map { FileManager.default.isExecutableFile(atPath: $0) } ?? false)
+        self.launchAtLoginStatus = LaunchAtLoginStatus(isSupported: bundleSupported, isEnabled: loaded.launchAtLogin)
 
         if UserDefaults.standard.object(forKey: Self.showMenuBarIconDefaultsKey) != nil {
             self.showMenuBarIcon = UserDefaults.standard.bool(forKey: Self.showMenuBarIconDefaultsKey)
@@ -108,6 +137,7 @@ public final class HUDStore {
     }
 
     private func wireSubStoreCallbacks() {
+        history.getSelectedProjectPath = { [weak self] in self?.workspace.selectedProjectPath }
         history.onArchivedTasksLoaded = { [weak self] projectPath, tasks in
             self?.workspace.applyArchivedTasks(for: projectPath, tasks: tasks)
         }
@@ -149,8 +179,11 @@ public final class HUDStore {
             self?.history.refreshHistory(for: projectPath)
         }
         workspace.onResetForProjectChange = { [weak self] in
-            self?.upgrade.resetForProjectChange()
-            self?.history.resetForProjectChange()
+            guard let self else { return }
+            self.upgrade.resetForProjectChange()
+            self.history.resetForProjectChange()
+            self.lastActionResult = nil
+            self.showActionOutput = false
         }
         workspace.onNavigateDocsTab = { [weak self] mode in
             guard let self else { return }
@@ -179,6 +212,20 @@ public final class HUDStore {
         upgrade.onSpecsReplaced = { [weak self] freshSpecs in
             guard let self, self.workspace.specs != freshSpecs else { return }
             self.workspace.specs = freshSpecs
+        }
+        upgrade.beginMutation = { [weak self] request in
+            self?.mutationState.begin(request)
+        }
+        upgrade.finishMutation = { [weak self] generation in
+            _ = self?.mutationState.finish(generation: generation)
+        }
+        upgrade.onCloseUpgradePopover = { [weak self] in
+            guard let self, self.presentationState.activeOverlay == .upgrade else { return }
+            self.dispatchPresentation(.setOverlay(nil))
+        }
+        upgrade.onToggleUpgradePopover = { [weak self] in
+            guard let self else { return }
+            self.dispatchPresentation(.setOverlay(self.presentationState.isUpgradePopoverOpen ? nil : .upgrade))
         }
         upgrade.getProjects = { [weak self] in self?.workspace.projects ?? [] }
         upgrade.getSelectedProject = { [weak self] in self?.workspace.selectedProject }
@@ -290,8 +337,14 @@ public final class HUDStore {
         set { upgrade.installedCLIVersion = newValue }
     }
     public var isUpgradePopoverOpen: Bool {
-        get { upgrade.isUpgradePopoverOpen }
-        set { upgrade.isUpgradePopoverOpen = newValue }
+        get { presentationState.isUpgradePopoverOpen }
+        set {
+            if newValue {
+                dispatchPresentation(.setOverlay(.upgrade))
+            } else if presentationState.activeOverlay == .upgrade {
+                dispatchPresentation(.setOverlay(nil))
+            }
+        }
     }
     public var upgradePopoverMode: UpgradePopoverMode {
         get { upgrade.upgradePopoverMode }
@@ -515,6 +568,7 @@ public final class HUDStore {
     public func runCreateNewAndCopyMergePrompt() { upgrade.runCreateNewAndCopyMergePrompt() }
     public func copyMergeNewFilesPrompt(overridePaths: [String]? = nil) { upgrade.copyMergeNewFilesPrompt(overridePaths: overridePaths) }
     public func openUpgradePopover() { upgrade.openUpgradePopover() }
+    public func resetBatchUpgrade() { upgrade.resetBatchUpgrade() }
     public func toggleBatchProjectSelection(_ projectPath: String) { upgrade.toggleBatchProjectSelection(projectPath) }
     public func runBatchUpgrade(createNew: Bool = true) { upgrade.runBatchUpgrade(createNew: createNew) }
     public func copyBatchMergeNewFilesPrompt() { upgrade.copyBatchMergeNewFilesPrompt() }
@@ -523,28 +577,68 @@ public final class HUDStore {
 
     // MARK: Presentation & Preference Controls
 
+    public func dispatchPresentation(_ event: PresentationEvent) {
+        let wasExpanded = presentationState.isExpanded
+        let wasModal = presentationState.isModalOpen
+        let wasMode = presentationState.presentationMode
+
+        let effects = HUDPresentationMachine.reduce(state: &presentationState, event: event)
+
+        let upgradeOpen = presentationState.isUpgradePopoverOpen
+        if upgrade.isUpgradePopoverOpen != upgradeOpen {
+            upgrade.isUpgradePopoverOpen = upgradeOpen
+        }
+
+        if toastQueue.setDisplayVisible(presentationState.isExpanded) {
+            rescheduleToastDismissTimer()
+        }
+
+        if effects.contains(.refreshSettingsStatus) {
+            refreshHookStatuses()
+            refreshLaunchAtLoginStatus()
+        }
+
+        if !effects.isEmpty {
+            onPresentationEffects?(effects)
+        }
+        if wasMode != presentationState.presentationMode {
+            onPresentationModeChanged?(presentationState.presentationMode)
+        }
+        if wasExpanded != presentationState.isExpanded {
+            onExpansionChanged?(presentationState.isExpanded)
+        }
+        if wasModal != presentationState.isModalOpen {
+            onModalPresentationChanged?(presentationState.isModalOpen)
+        }
+    }
+
+    public func handleEscapeKey(inTextField: Bool) -> Bool {
+        let before = presentationState
+        dispatchPresentation(.escapePressed(inTextField: inTextField))
+        return presentationState != before
+    }
+
     public func expand() {
-        guard !isExpanded else { return }
-        isExpanded = true
-        onExpansionChanged?(true)
+        dispatchPresentation(.expandRequested)
     }
 
     public func collapse() {
-        guard isExpanded || isSettingsOpen else { return }
-        isSettingsOpen = false
-        isExpanded = false
-        onExpansionChanged?(false)
+        dispatchPresentation(.collapseRequested)
     }
 
     public func toggleExpanded() {
-        if isExpanded { collapse() } else { expand() }
+        dispatchPresentation(.toggleExpanded)
+    }
+
+    public func openSettings() {
+        dispatchPresentation(.setOverlay(.settings))
     }
 
     public func toggleSettings() {
-        isSettingsOpen.toggle()
         if isSettingsOpen {
-            refreshHookStatuses()
-            refreshLaunchAtLoginStatus()
+            dispatchPresentation(.setOverlay(nil))
+        } else {
+            dispatchPresentation(.setOverlay(.settings))
         }
     }
 
@@ -552,7 +646,7 @@ public final class HUDStore {
         guard config.presentationMode != mode else { return }
         config.presentationMode = mode
         persistConfig()
-        onPresentationModeChanged?(mode)
+        dispatchPresentation(.presentationModeChanged(mode))
         showToast(l10n.t(
             mode == .notch ? "Switched to Notch HUD" : "Switched to Edge Pill",
             mode == .notch ? "已切换至刘海 HUD" : "已切换至吸边胶囊"
@@ -593,29 +687,34 @@ public final class HUDStore {
     }
 
     public func syncLaunchAtLoginOnLaunch() {
+        launchAtLoginRefreshTask?.cancel()
         let currentProvider = provider
-        Task { [weak self] in
+        launchAtLoginRefreshTask = Task { [weak self] in
             let status = await Task.detached(priority: .utility) {
                 currentProvider.syncLaunchAtLogin()
             }.value
-            guard let self else { return }
+            guard !Task.isCancelled, let self, !self.isUpdatingLaunchAtLogin else { return }
             self.applyLaunchAtLoginStatus(status, persistIfChanged: true)
         }
     }
 
     public func refreshLaunchAtLoginStatus() {
+        guard !isUpdatingLaunchAtLogin else { return }
+        launchAtLoginRefreshTask?.cancel()
         let currentProvider = provider
-        Task { [weak self] in
+        launchAtLoginRefreshTask = Task { [weak self] in
             let status = await Task.detached(priority: .utility) {
                 currentProvider.getLaunchAtLoginStatus()
             }.value
-            guard let self else { return }
+            guard !Task.isCancelled, let self, !self.isUpdatingLaunchAtLogin else { return }
             self.applyLaunchAtLoginStatus(status, persistIfChanged: true)
         }
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
         guard !isUpdatingLaunchAtLogin else { return }
+        launchAtLoginRefreshTask?.cancel()
+        launchAtLoginRefreshTask = nil
         isUpdatingLaunchAtLogin = true
         let currentProvider = provider
         Task { [weak self] in
@@ -721,14 +820,20 @@ public final class HUDStore {
             showToast(l10n.t("Select a Trellis project first", "请先选择一个 Trellis 项目"), isError: true)
             return
         }
+        guard let mutationGen = mutationState.begin(.workflowCheck(projectPath: projectPath)) else {
+            return
+        }
         runningAction = .workflowCheck
         let currentProvider = provider
         Task { [weak self] in
             let result = await currentProvider.runWorkflowCheck(projectPath)
             guard let self else { return }
+            _ = self.mutationState.finish(generation: mutationGen)
             self.runningAction = nil
             guard self.selectedProject?.path == projectPath else { return }
             self.lastActionResult = result
+            self.lastActionGeneration += 1
+            self.showActionOutput = true
             if result.success {
                 let firstLine = result.message
                     .split(whereSeparator: \.isNewline)
@@ -758,28 +863,41 @@ public final class HUDStore {
             showToast(l10n.t("Select an active task first", "请先选择一个活跃任务"), isError: true)
             return
         }
+        let projectPath = task.projectPath
+        let taskId = task.id
+        let taskDir = task.dir
+        guard let mutationGen = mutationState.begin(.taskAction(action, projectPath: projectPath, taskId: taskId)) else {
+            return
+        }
         runningAction = action
         let currentProvider = provider
-        let projectPath = task.projectPath
-        let taskDir = task.dir
         let allowEmptyContext = (action == .start) && !task.workflowDefinition.requiresContextCuration
 
         Task { [weak self] in
             let result = await currentProvider.runTaskAction(action, projectPath, taskDir, allowEmptyContext)
             guard let self else { return }
+            _ = self.mutationState.finish(generation: mutationGen)
             self.runningAction = nil
-            self.lastActionResult = result
+            let isStillCurrentProject = (self.selectedProject?.path == projectPath)
+            let isStillCurrentTask = isStillCurrentProject && (self.selectedTask?.id == taskId)
+            if isStillCurrentTask {
+                self.lastActionResult = result
+                self.lastActionGeneration += 1
+                self.showActionOutput = true
+            }
             if result.success {
-                let verb: String = switch action {
-                case .validate: self.l10n.t("Validation passed", "校验通过")
-                case .start: self.l10n.t("Task started", "任务已启动")
-                case .archive: self.l10n.t("Task archived", "任务已归档")
-                default: self.l10n.t("Action succeeded", "操作成功")
+                if isStillCurrentProject {
+                    let verb: String = switch action {
+                    case .validate: self.l10n.t("Validation passed", "校验通过")
+                    case .start: self.l10n.t("Task started", "任务已启动")
+                    case .archive: self.l10n.t("Task archived", "任务已归档")
+                    default: self.l10n.t("Action succeeded", "操作成功")
+                    }
+                    self.showToast(result.message.isEmpty ? verb : result.message)
                 }
-                self.showToast(result.message.isEmpty ? verb : result.message)
                 self.history.markDirty()
                 self.refreshAll()
-            } else {
+            } else if isStillCurrentProject {
                 let detail = result.message.isEmpty ? result.stderr : result.message
                 let firstLine = detail.split(whereSeparator: \.isNewline).first.map(String.init)
                     ?? self.l10n.t("Action failed", "操作失败")
@@ -798,6 +916,7 @@ public final class HUDStore {
             : (WorktreeResolver.resolveTrellisProject(for: rawProject)?.trellisRoot
                 ?? ConfigStore.normalizePath(rawProject))
 
+        var didDiscoverNewProject = false
         if !isKnownCanonicalProject,
            !workspace.projects.contains(where: { $0.path == normalizedProject }),
            !config.dynamicProjects.contains(normalizedProject),
@@ -807,7 +926,7 @@ public final class HUDStore {
             if FileManager.default.fileExists(atPath: trellisTasksPath, isDirectory: &isDir), isDir.boolValue {
                 config.dynamicProjects.append(normalizedProject)
                 persistConfig()
-                refreshAll()
+                didDiscoverNewProject = true
             }
         }
 
@@ -817,27 +936,49 @@ public final class HUDStore {
             activeTasks: workspace.activeTasks,
             selectedTaskId: workspace.selectedTaskId
         )
-        guard outcome.applied else { return }
+        guard outcome.applied else {
+            if didDiscoverNewProject {
+                refreshAll()
+            }
+            return
+        }
 
         if let alert = outcome.attentionSession {
             onAttentionAlert?(alert)
         }
 
+        let knownProjectPaths = didDiscoverNewProject
+            ? workspace.projects.map(\.path) + [normalizedProject]
+            : workspace.projects.map(\.path)
+
+        let didFollowProject: Bool
         if WorkspaceSelectionPolicy.shouldFollowHookFocus(
             autoFollowFocus: config.autoFollowFocus,
             isInspecting: isExpanded,
             currentProjectPath: workspace.selectedProjectPath,
             hookProjectPath: outcome.normalizedProject,
-            knownProjectPaths: workspace.projects.map(\.path)
+            knownProjectPaths: knownProjectPaths
         ) {
-            workspace.selectedProjectPath = outcome.normalizedProject
-            workspace.refreshSelectedProjectDetails()
+            workspace.selectProject(outcome.normalizedProject, preferredTaskDirToSelect: event.taskId)
+            didFollowProject = true
+        } else {
+            didFollowProject = false
+            if config.autoFollowFocus,
+               !isExpanded,
+               outcome.normalizedProject == workspace.selectedProjectPath,
+               let taskId = event.taskId,
+               let match = workspace.activeTasks.first(where: { $0.dir == taskId || $0.record.id == taskId }),
+               workspace.selectedTaskId != match.id {
+                workspace.selectTask(match.id)
+            }
         }
-        if config.autoFollowFocus, !isExpanded, let taskId = event.taskId,
-           let match = workspace.activeTasks.first(where: { $0.dir == taskId || $0.record.id == taskId }),
-           workspace.selectedTaskId != match.id {
-            workspace.selectedTaskId = match.id
-            workspace.refreshSpecsAndGitForSelectedTaskIfNeeded()
+
+        if didDiscoverNewProject {
+            if didFollowProject {
+                workspace.refreshProjectsCatalog()
+            } else {
+                refreshAll()
+            }
         }
     }
 
@@ -849,7 +990,8 @@ public final class HUDStore {
     // MARK: Watched Roots & Hook Configuration (Settings)
 
     public func addRootFolderInteractive() {
-        onModalPresentationChanged?(true)
+        guard !presentationState.isModalOpen else { return }
+        dispatchPresentation(.openSystemModal)
         NSApp.activate(ignoringOtherApps: true)
 
         let panel = NSOpenPanel()
@@ -864,7 +1006,7 @@ public final class HUDStore {
         panel.begin { [weak self] response in
             Task { @MainActor in
                 guard let self else { return }
-                self.onModalPresentationChanged?(false)
+                self.dispatchPresentation(.closeSystemModal)
                 if response == .OK, let url = panel.url {
                     self.addRootFolder(url.path)
                 }
@@ -902,12 +1044,14 @@ public final class HUDStore {
     }
 
     public func refreshHookStatuses() {
+        guard updatingHookAgent == nil else { return }
+        hookStatusRefreshTask?.cancel()
         let currentProvider = provider
-        Task { [weak self] in
+        hookStatusRefreshTask = Task { [weak self] in
             let latest = await Task.detached(priority: .utility) {
                 currentProvider.getHookStatuses()
             }.value
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.updatingHookAgent == nil else { return }
             if self.hookStatuses != latest {
                 self.hookStatuses = latest
             }
@@ -916,6 +1060,8 @@ public final class HUDStore {
 
     public func setHookEnabled(_ enabled: Bool, for agent: AgentKind) {
         guard updatingHookAgent == nil else { return }
+        hookStatusRefreshTask?.cancel()
+        hookStatusRefreshTask = nil
         updatingHookAgent = agent
         let currentProvider = provider
         Task { [weak self] in
@@ -944,20 +1090,36 @@ public final class HUDStore {
     // MARK: Toast Helpers & Config Persistence
 
     public func showToast(_ message: String, isError: Bool = false) {
-        toastDismissTask?.cancel()
-        let toast = StatusToast(message: message, isError: isError)
-        statusToast = toast
-        let duration: Duration = isError ? .seconds(4.5) : .seconds(2.2)
-        toastDismissTask = Task { [weak self] in
-            try? await Task.sleep(for: duration)
-            guard !Task.isCancelled, let self, self.statusToast?.id == toast.id else { return }
-            self.statusToast = nil
-        }
+        let entry = ToastEntry(message: message, isError: isError)
+        let changed = toastQueue.enqueue(entry)
+        guard changed else { return }
+        statusToast = toastQueue.current.map { StatusToast(id: $0.id, message: $0.message, isError: $0.isError) }
+        rescheduleToastDismissTimer()
     }
 
     public func dismissToast() {
+        dismissToast(matchingId: nil)
+    }
+
+    private func dismissToast(matchingId: UUID?) {
+        _ = toastQueue.dismissCurrent(id: matchingId)
+        statusToast = toastQueue.current.map { StatusToast(id: $0.id, message: $0.message, isError: $0.isError) }
+        rescheduleToastDismissTimer()
+    }
+
+    private func rescheduleToastDismissTimer() {
         toastDismissTask?.cancel()
-        statusToast = nil
+        toastDismissTask = nil
+        guard let seconds = toastQueue.dismissDurationSeconds,
+              let activeId = toastQueue.current?.id else {
+            return
+        }
+        let ms = Int((seconds * 1000).rounded())
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            guard !Task.isCancelled, let self else { return }
+            self.dismissToast(matchingId: activeId)
+        }
     }
 
     private func persistConfig() {

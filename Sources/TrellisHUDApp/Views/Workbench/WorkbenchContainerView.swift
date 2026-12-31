@@ -38,9 +38,6 @@ public struct WorkbenchContainerView: View {
             ResizeGripAffordance()
         }
         .shadow(color: Color.black.opacity(0.24), radius: 22, x: 0, y: 10)
-        .onExitCommand {
-            store.collapse()
-        }
     }
 }
 
@@ -309,7 +306,6 @@ private struct WorkbenchTopBarView: View {
                 .foregroundStyle(.primary.opacity(0.8))
         }
         .buttonStyle(InteractiveSurfaceButtonStyle(cornerRadius: 6, baseFill: Color.primary.opacity(0.06)))
-        .keyboardShortcut(.escape, modifiers: [])
         .help(l10n.t("Collapse Workbench (Esc)", "收起工作台 (Esc)"))
     }
 }

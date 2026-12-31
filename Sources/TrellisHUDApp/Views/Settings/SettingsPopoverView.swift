@@ -27,10 +27,6 @@ public struct SettingsPopoverView: View {
         .frame(width: 400)
         .frame(maxHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear {
-            store.refreshHookStatuses()
-            store.refreshLaunchAtLoginStatus()
-        }
     }
 
     private func header(l10n: L10n) -> some View {
@@ -308,7 +304,8 @@ public struct SettingsPopoverView: View {
 
     private func hookRow(_ status: AgentHookStatusInfo, l10n: L10n) -> some View {
         let isUpdating = store.updatingHookAgent == status.agent
-        let tooltip = [status.detail, HUDVisuals.abbreviateHome(status.configPath)]
+        let isDegraded = status.health == .degraded
+        let tooltip = [status.diagnostic, status.detail, HUDVisuals.abbreviateHome(status.configPath)]
             .compactMap { value -> String? in
                 guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
                     return nil
@@ -333,6 +330,13 @@ public struct SettingsPopoverView: View {
 
             Text(status.agent.displayName)
                 .font(.system(size: 11.5, weight: .medium))
+
+            if isDegraded {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                    .help(status.diagnostic ?? l10n.t("Hook installation is degraded; toggle on to repair.", "Hook 安装状态异常，可重新开启修复。"))
+            }
 
             Spacer(minLength: 4)
 

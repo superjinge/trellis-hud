@@ -402,8 +402,12 @@ struct DraggableSplitView<Sidebar: View, Detail: View>: View {
 
     @State private var dragStartWidth: CGFloat?
     @State private var isHoveringDivider = false
-    @State private var isDraggingDivider = false
+    @GestureState private var isGestureDragging = false
     @State private var cursorPushed = false
+    @State private var cursorOwnerId = UUID()
+
+    private var cursorOwner: String { "split-divider-\(cursorOwnerId.uuidString)" }
+    private var isDraggingDivider: Bool { isGestureDragging }
 
     init(
         storageKey: String,
@@ -440,8 +444,19 @@ struct DraggableSplitView<Sidebar: View, Detail: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .coordinateSpace(name: "DraggableSplitSpace")
+        .onChange(of: isSidebarCollapsed) { _, collapsed in
+            if collapsed {
+                resetDividerInteraction()
+            }
+        }
+        .onChange(of: isGestureDragging) { _, dragging in
+            if !dragging {
+                dragStartWidth = nil
+            }
+            updateResizeCursor()
+        }
         .onDisappear {
-            popCursorIfNeeded()
+            resetDividerInteraction()
         }
     }
 
@@ -462,41 +477,119 @@ struct DraggableSplitView<Sidebar: View, Detail: View>: View {
             isHoveringDivider = hovering
             updateResizeCursor()
         }
+        .onDisappear {
+            resetDividerInteraction()
+        }
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named("DraggableSplitSpace"))
+                .updating($isGestureDragging) { _, state, _ in
+                    state = true
+                }
                 .onChanged { value in
                     if dragStartWidth == nil {
                         dragStartWidth = clampedWidth
-                        isDraggingDivider = true
-                        updateResizeCursor()
                     }
                     let base = dragStartWidth ?? clampedWidth
                     let proposed = min(max(base + value.translation.width, minWidth), maxWidth)
                     storedWidth = Double(proposed)
+                    updateResizeCursor()
                 }
                 .onEnded { _ in
                     dragStartWidth = nil
-                    isDraggingDivider = false
                     updateResizeCursor()
                 }
         )
     }
 
+    private func resetDividerInteraction() {
+        dragStartWidth = nil
+        isHoveringDivider = false
+        popCursorIfNeeded()
+    }
+
     private func updateResizeCursor() {
         let shouldShow = isHoveringDivider || isDraggingDivider
         if shouldShow && !cursorPushed {
-            NSCursor.resizeLeftRight.push()
+            HUDCursorStack.set(.resizeLeftRight, owner: cursorOwner)
             cursorPushed = true
         } else if !shouldShow && cursorPushed {
-            NSCursor.pop()
+            HUDCursorStack.clear(owner: cursorOwner)
             cursorPushed = false
         }
     }
 
     private func popCursorIfNeeded() {
         if cursorPushed {
-            NSCursor.pop()
+            HUDCursorStack.clear(owner: cursorOwner)
             cursorPushed = false
+        }
+    }
+}
+
+// MARK: - Coordinated Single-Frame Cursor Stack (prevents cross-view NSCursor LIFO corruption)
+
+@MainActor
+enum HUDCursorStack {
+    private static var entries: [(owner: String, cursor: NSCursor)] = []
+    private static var hasPushed = false
+
+    static func set(_ cursor: NSCursor, owner: String) {
+        entries.removeAll { $0.owner == owner }
+        entries.append((owner: owner, cursor: cursor))
+        sync()
+    }
+
+    static func clear(owner: String) {
+        let before = entries.count
+        entries.removeAll { $0.owner == owner }
+        guard entries.count != before else { return }
+        sync()
+    }
+
+    private static func sync() {
+        if let top = entries.last {
+            if hasPushed {
+                top.cursor.set()
+            } else {
+                top.cursor.push()
+                hasPushed = true
+            }
+        } else if hasPushed {
+            NSCursor.pop()
+            hasPushed = false
+        }
+    }
+}
+
+// MARK: - Shared Breathing Status LED (TimelineView-driven, zero Task.sleep races)
+
+struct StatusPulseIndicator: View {
+    let color: Color
+    let isBreathing: Bool
+    var dotSize: CGFloat = 6.5
+    var haloSize: CGFloat = 12
+    var minHaloOpacity: Double = 0.12
+    var maxHaloOpacity: Double = 0.42
+    var minScale: CGFloat = 0.85
+    var maxScale: CGFloat = 1.2
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isBreathing)) { context in
+            let wave: Double = {
+                guard isBreathing else { return 0 }
+                let t = context.date.timeIntervalSinceReferenceDate
+                return (sin(t * (.pi * 2.0 / 2.8)) + 1.0) * 0.5
+            }()
+            ZStack {
+                Circle()
+                    .fill(color.opacity(isBreathing ? (minHaloOpacity + (maxHaloOpacity - minHaloOpacity) * wave) : 0))
+                    .frame(width: haloSize, height: haloSize)
+                    .scaleEffect(isBreathing ? (minScale + (maxScale - minScale) * CGFloat(wave)) : minScale)
+                Circle()
+                    .fill(color)
+                    .frame(width: dotSize, height: dotSize)
+            }
+            .frame(width: haloSize, height: haloSize)
         }
     }
 }

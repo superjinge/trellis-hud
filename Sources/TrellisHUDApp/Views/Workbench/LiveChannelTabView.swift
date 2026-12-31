@@ -15,6 +15,15 @@ struct LiveChannelTabView: View {
             }
             .padding(14)
         }
+        .onChange(of: store.selectedChannelId) { _, _ in
+            selectedThreadFilter = nil
+        }
+        .onChange(of: store.selectedChannel?.threads) { _, newThreads in
+            if let filter = selectedThreadFilter,
+               !(newThreads ?? []).contains(where: { $0.thread == filter }) {
+                selectedThreadFilter = nil
+            }
+        }
     }
 
     // MARK: - Top Section: Multi-Agent Attention Inbox
@@ -61,7 +70,7 @@ struct LiveChannelTabView: View {
                         title: l10n.t("No Active Sessions", "暂无活跃会话")
                     )
                     Button(l10n.t("Configure Agent Hooks…", "配置 Agent Hook…")) {
-                        store.isSettingsOpen = true
+                        store.openSettings()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

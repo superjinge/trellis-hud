@@ -1,17 +1,57 @@
 import Foundation
 
+public enum HookInstallHealth: String, Sendable, Codable, Equatable {
+    case installed
+    case missing
+    case degraded
+}
+
 public struct HookInstallStatus: Sendable, Codable, Equatable, Identifiable {
     public var id: String { agent.rawValue }
     public var agent: AgentKind
     public var installed: Bool
     public var configExists: Bool
     public var configPath: String
+    public var health: HookInstallHealth
+    public var diagnostic: String?
 
-    public init(agent: AgentKind, installed: Bool, configExists: Bool, configPath: String) {
+    public init(
+        agent: AgentKind,
+        installed: Bool,
+        configExists: Bool,
+        configPath: String,
+        health: HookInstallHealth? = nil,
+        diagnostic: String? = nil
+    ) {
         self.agent = agent
         self.installed = installed
         self.configExists = configExists
         self.configPath = configPath
+        self.health = health ?? (installed ? .installed : .missing)
+        self.diagnostic = diagnostic
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case agent, installed, configExists, configPath, health, diagnostic
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let agent = try c.decode(AgentKind.self, forKey: .agent)
+        let installed = try c.decode(Bool.self, forKey: .installed)
+        let configExists = try c.decode(Bool.self, forKey: .configExists)
+        let configPath = try c.decode(String.self, forKey: .configPath)
+        let health = try c.decodeIfPresent(HookInstallHealth.self, forKey: .health)
+            ?? (installed ? .installed : .missing)
+        let diagnostic = try c.decodeIfPresent(String.self, forKey: .diagnostic)
+        self.init(
+            agent: agent,
+            installed: installed,
+            configExists: configExists,
+            configPath: configPath,
+            health: health,
+            diagnostic: diagnostic
+        )
     }
 }
 
@@ -51,16 +91,115 @@ public struct HookInstaller: Sendable {
     }
 
     public static func resolveDefaultHookExecutable() -> String {
+        let fm = FileManager.default
         let current = Bundle.main.bundleURL
-        let helper = current.appendingPathComponent("Contents/Helpers/trellis-card-hook").path
-        if FileManager.default.isExecutableFile(atPath: helper) {
-            return helper
+        let bundleHelper = current.appendingPathComponent("Contents/Helpers/trellis-card-hook").path
+        if fm.isExecutableFile(atPath: bundleHelper) {
+            return bundleHelper
         }
-        let argv0 = ProcessInfo.processInfo.arguments.first ?? "/usr/local/bin/trellis-card-hook"
-        if FileManager.default.isExecutableFile(atPath: argv0) {
-            return URL(fileURLWithPath: argv0).standardizedFileURL.path
+        if let argv0 = ProcessInfo.processInfo.arguments.first, !argv0.isEmpty {
+            let argvURL = URL(fileURLWithPath: argv0).standardizedFileURL
+            let siblingHelper = argvURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("trellis-card-hook")
+                .path
+            if fm.isExecutableFile(atPath: siblingHelper) {
+                return siblingHelper
+            }
+            let base = argvURL.lastPathComponent.lowercased()
+            if (base == "trellis-card-hook" || base == "trellis-card"),
+               fm.isExecutableFile(atPath: argvURL.path) {
+                return argvURL.path
+            }
         }
-        return argv0
+        let installedHelper = "/Applications/TrellisHUD.app/Contents/Helpers/trellis-card-hook"
+        if fm.isExecutableFile(atPath: installedHelper) {
+            return installedHelper
+        }
+        return "/usr/local/bin/trellis-card-hook"
+    }
+
+    public static func extractExecutablePath(from command: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let exePath: String
+        if trimmed.hasPrefix("'") {
+            var idx = trimmed.index(after: trimmed.startIndex)
+            var result = ""
+            var closed = false
+            while idx < trimmed.endIndex {
+                let ch = trimmed[idx]
+                if ch == "'" {
+                    let rest = trimmed[trimmed.index(after: idx)...]
+                    if rest.hasPrefix("\\''") {
+                        result.append("'")
+                        idx = trimmed.index(idx, offsetBy: 4)
+                        continue
+                    }
+                    closed = true
+                    break
+                }
+                result.append(ch)
+                idx = trimmed.index(after: idx)
+            }
+            guard closed, !result.isEmpty else { return nil }
+            exePath = result
+        } else if trimmed.hasPrefix("\"") {
+            var idx = trimmed.index(after: trimmed.startIndex)
+            var result = ""
+            var closed = false
+            while idx < trimmed.endIndex {
+                let ch = trimmed[idx]
+                if ch == "\\", trimmed.index(after: idx) < trimmed.endIndex {
+                    let next = trimmed.index(after: idx)
+                    result.append(trimmed[next])
+                    idx = trimmed.index(after: next)
+                    continue
+                }
+                if ch == "\"" {
+                    closed = true
+                    break
+                }
+                result.append(ch)
+                idx = trimmed.index(after: idx)
+            }
+            guard closed, !result.isEmpty else { return nil }
+            exePath = result
+        } else {
+            guard let hookRange = trimmed.range(of: " hook ") else { return nil }
+            let raw = String(trimmed[..<hookRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty else { return nil }
+            exePath = raw
+        }
+
+        let base = URL(fileURLWithPath: exePath).lastPathComponent.lowercased()
+        guard base == "trellis-card" || base == "trellis-card-hook" || base == "trellis-hud" else {
+            return nil
+        }
+        return exePath
+    }
+
+    public static func extractOwnedCommandExecutables(from value: Any) -> [String] {
+        var found: [String] = []
+        collectOwnedExecutables(from: value, into: &found)
+        return found
+    }
+
+    private static func collectOwnedExecutables(from value: Any, into results: inout [String]) {
+        if let dict = value as? [String: Any] {
+            if let cmd = dict["command"] as? String, isOwnedCommand(cmd),
+               let exe = extractExecutablePath(from: cmd) {
+                results.append(exe)
+            }
+            for nested in dict.values {
+                collectOwnedExecutables(from: nested, into: &results)
+            }
+        } else if let arr = value as? [Any] {
+            for item in arr {
+                collectOwnedExecutables(from: item, into: &results)
+            }
+        }
     }
 
     public static func shellSingleQuote(_ value: String) -> String {
@@ -120,26 +259,123 @@ public struct HookInstaller: Sendable {
         switch agent {
         case .pi, .opencode:
             let exists = fm.fileExists(atPath: path.path)
-            return HookInstallStatus(agent: agent, installed: exists, configExists: exists, configPath: path.path)
+            return HookInstallStatus(
+                agent: agent,
+                installed: exists,
+                configExists: exists,
+                configPath: path.path,
+                health: exists ? .installed : .missing,
+                diagnostic: nil
+            )
         case .dsh:
             let pkgExists = fm.fileExists(atPath: path.appendingPathComponent("package.json").path)
-            let installed = pkgExists && isDSHMountedInProfile()
-            return HookInstallStatus(agent: agent, installed: installed, configExists: pkgExists, configPath: path.path)
-        case .claude, .codex, .cursor, .antigravity:
-            let exists = fm.fileExists(atPath: path.path)
-            guard exists,
-                  let data = try? Data(contentsOf: path),
-                  let obj = try? JSONSerialization.jsonObject(with: data) else {
-                return HookInstallStatus(agent: agent, installed: false, configExists: exists, configPath: path.path)
+            let mounted = isDSHMountedInProfile()
+            if pkgExists && mounted {
+                return HookInstallStatus(
+                    agent: agent,
+                    installed: true,
+                    configExists: true,
+                    configPath: path.path,
+                    health: .installed,
+                    diagnostic: nil
+                )
+            }
+            if pkgExists != mounted {
+                let reason = pkgExists
+                    ? "DSH bridge files exist but plugin is not mounted in web profile."
+                    : "DSH plugin is mounted in web profile but bridge files are missing."
+                return HookInstallStatus(
+                    agent: agent,
+                    installed: false,
+                    configExists: pkgExists,
+                    configPath: path.path,
+                    health: .degraded,
+                    diagnostic: reason
+                )
             }
             return HookInstallStatus(
                 agent: agent,
-                installed: Self.containsOwnedCommand(obj),
+                installed: false,
+                configExists: false,
+                configPath: path.path,
+                health: .missing,
+                diagnostic: nil
+            )
+        case .claude, .codex, .cursor, .antigravity:
+            let exists = fm.fileExists(atPath: path.path)
+            guard exists else {
+                return HookInstallStatus(
+                    agent: agent,
+                    installed: false,
+                    configExists: false,
+                    configPath: path.path,
+                    health: .missing,
+                    diagnostic: nil
+                )
+            }
+            guard let data = try? Data(contentsOf: path),
+                  let obj = try? JSONSerialization.jsonObject(with: data) else {
+                return HookInstallStatus(
+                    agent: agent,
+                    installed: false,
+                    configExists: true,
+                    configPath: path.path,
+                    health: .degraded,
+                    diagnostic: "Invalid JSON in hook configuration."
+                )
+            }
+            guard Self.containsOwnedCommand(obj) else {
+                return HookInstallStatus(
+                    agent: agent,
+                    installed: false,
+                    configExists: true,
+                    configPath: path.path,
+                    health: .missing,
+                    diagnostic: nil
+                )
+            }
+            let ownedExecutables = Self.extractOwnedCommandExecutables(from: obj)
+            if let missingExe = ownedExecutables.first(where: { !fm.isExecutableFile(atPath: $0) }) {
+                return HookInstallStatus(
+                    agent: agent,
+                    installed: false,
+                    configExists: true,
+                    configPath: path.path,
+                    health: .degraded,
+                    diagnostic: "Hook executable not found or not executable: \(missingExe)"
+                )
+            }
+            if agent == .codex {
+                let tomlURL = codexConfigTOMLURL()
+                let tomlText = (try? String(contentsOf: tomlURL, encoding: .utf8)) ?? ""
+                if !Self.isCodexHooksFeatureEnabled(tomlText) {
+                    return HookInstallStatus(
+                        agent: agent,
+                        installed: false,
+                        configExists: true,
+                        configPath: path.path,
+                        health: .degraded,
+                        diagnostic: "Codex hooks.json is registered but [features] hooks = true is missing in config.toml."
+                    )
+                }
+            }
+            return HookInstallStatus(
+                agent: agent,
+                installed: true,
                 configExists: true,
-                configPath: path.path
+                configPath: path.path,
+                health: .installed,
+                diagnostic: nil
             )
         case .unknown:
-            return HookInstallStatus(agent: agent, installed: false, configExists: false, configPath: path.path)
+            return HookInstallStatus(
+                agent: agent,
+                installed: false,
+                configExists: false,
+                configPath: path.path,
+                health: .missing,
+                diagnostic: nil
+            )
         }
     }
 
@@ -216,16 +452,17 @@ public struct HookInstaller: Sendable {
         }
 
         for event in claudeCodexEvents {
-            var entries = (hooks[event] as? [Any]) ?? []
+            let entries = (hooks[event] as? [Any]) ?? []
+            var updatedEntries: [Any] = []
             var replacedOwned = false
             var wildcardGroupIndex: Int?
 
-            for idx in entries.indices {
-                if var entryObj = entries[idx] as? [String: Any],
+            for entry in entries {
+                if var entryObj = entry as? [String: Any],
                    let nested = entryObj["hooks"] as? [Any] {
                     let matcher = (entryObj["matcher"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     if wildcardGroupIndex == nil && (matcher.isEmpty || matcher == "*") {
-                        wildcardGroupIndex = idx
+                        wildcardGroupIndex = updatedEntries.count
                     }
                     var updatedNested: [Any] = []
                     for item in nested {
@@ -242,33 +479,36 @@ public struct HookInstaller: Sendable {
                         updatedNested.append(item)
                     }
                     entryObj["hooks"] = updatedNested
-                    entries[idx] = entryObj
-                } else if var dict = entries[idx] as? [String: Any],
+                    updatedEntries.append(entryObj)
+                } else if var dict = entry as? [String: Any],
                           let cmd = dict["command"] as? String,
                           isOwnedCommand(cmd) {
                     if !replacedOwned {
                         dict["command"] = command
-                        entries[idx] = dict
+                        updatedEntries.append(dict)
                         replacedOwned = true
                     }
+                    continue
+                } else {
+                    updatedEntries.append(entry)
                 }
             }
 
             if !replacedOwned {
                 if let targetIdx = wildcardGroupIndex,
-                   var entryObj = entries[targetIdx] as? [String: Any],
+                   var entryObj = updatedEntries[targetIdx] as? [String: Any],
                    var nested = entryObj["hooks"] as? [Any] {
                     nested.append(["type": "command", "command": command])
                     entryObj["hooks"] = nested
-                    entries[targetIdx] = entryObj
+                    updatedEntries[targetIdx] = entryObj
                 } else {
-                    entries.append([
+                    updatedEntries.append([
                         "matcher": "*",
                         "hooks": [["type": "command", "command": command]],
                     ])
                 }
             }
-            hooks[event] = entries
+            hooks[event] = updatedEntries
         }
         result["hooks"] = hooks
         return result
@@ -432,14 +672,16 @@ public struct HookInstaller: Sendable {
         }
     }
 
-    private func enableCodexHooksFeature() throws {
+    private func codexConfigTOMLURL() -> URL {
         let env = ProcessInfo.processInfo.environment
-        let tomlURL: URL
         if let p = env["TRELLIS_CARD_CODEX_CONFIG_TOML"] {
-            tomlURL = URL(fileURLWithPath: p)
-        } else {
-            tomlURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
+            return URL(fileURLWithPath: p)
         }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml")
+    }
+
+    private func enableCodexHooksFeature() throws {
+        let tomlURL = codexConfigTOMLURL()
         let existing: String
         if FileManager.default.fileExists(atPath: tomlURL.path) {
             existing = try String(contentsOf: tomlURL, encoding: .utf8)
@@ -450,22 +692,78 @@ public struct HookInstaller: Sendable {
         try writeDataAtomic(Data(updated.utf8), to: tomlURL)
     }
 
+    private static func stripTOMLInlineComment(_ rawLine: String) -> String {
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var result = ""
+        for ch in rawLine {
+            if escaped {
+                result.append(ch)
+                escaped = false
+                continue
+            }
+            if inDouble && ch == "\\" {
+                result.append(ch)
+                escaped = true
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+            } else if ch == "'" && !inDouble {
+                inSingle.toggle()
+            } else if ch == "#" && !inSingle && !inDouble {
+                break
+            }
+            result.append(ch)
+        }
+        return result.trimmingCharacters(in: .whitespaces)
+    }
+
+    public static func isCodexHooksFeatureEnabled(_ content: String) -> Bool {
+        let normalized = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var inFeatures = false
+
+        for rawLine in lines {
+            let clean = stripTOMLInlineComment(rawLine)
+            guard !clean.isEmpty else { continue }
+            if clean.hasPrefix("[") && clean.hasSuffix("]") {
+                inFeatures = (clean == "[features]")
+                continue
+            }
+            if inFeatures, let eq = clean.firstIndex(of: "=") {
+                let lhs = clean[..<eq].trimmingCharacters(in: .whitespaces)
+                let rhs = clean[clean.index(after: eq)...].trimmingCharacters(in: .whitespaces).lowercased()
+                if lhs == "hooks" {
+                    return rhs == "true"
+                }
+            }
+        }
+        return false
+    }
+
     public static func upsertCodexHooksTOML(_ content: String) -> String {
-        var lines = content.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let normalized = content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var inFeatures = false
         var featuresHeaderIdx: Int?
         var hooksLineIdx: Int?
 
         for (idx, rawLine) in lines.enumerated() {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
-                inFeatures = (trimmed == "[features]")
+            let clean = stripTOMLInlineComment(rawLine)
+            guard !clean.isEmpty else { continue }
+            if clean.hasPrefix("[") && clean.hasSuffix("]") {
+                inFeatures = (clean == "[features]")
                 if inFeatures { featuresHeaderIdx = idx }
                 continue
             }
-            if inFeatures {
-                let lhs = trimmed.split(separator: "=", maxSplits: 1).first?
-                    .trimmingCharacters(in: .whitespaces)
+            if inFeatures, let eq = clean.firstIndex(of: "=") {
+                let lhs = clean[..<eq].trimmingCharacters(in: .whitespaces)
                 if lhs == "hooks" {
                     hooksLineIdx = idx
                     break
@@ -478,11 +776,15 @@ public struct HookInstaller: Sendable {
         } else if let headerIdx = featuresHeaderIdx {
             lines.insert("hooks = true", at: headerIdx + 1)
         } else {
-            if !content.isEmpty && !content.hasSuffix("\n") {
-                lines.append("")
+            if normalized.isEmpty {
+                lines = ["[features]", "hooks = true"]
+            } else {
+                if !normalized.hasSuffix("\n") {
+                    lines.append("")
+                }
+                lines.append("[features]")
+                lines.append("hooks = true")
             }
-            lines.append("[features]")
-            lines.append("hooks = true")
         }
         return lines.joined(separator: "\n") + (lines.last?.isEmpty == true ? "" : "\n")
     }
@@ -545,12 +847,20 @@ public struct HookInstaller: Sendable {
 
     private func installDSHBridge(at dir: URL) throws {
         let fm = FileManager.default
-        try fm.createDirectory(at: dir.appendingPathComponent("src", isDirectory: true), withIntermediateDirectories: true)
-        for rel in ["package.json", "cordis.patch.yml", "src/index.js", "src/lib.js"] {
-            let data = try loadBundledTemplate(relativePath: "dsh/\(rel)")
-            try writeDataAtomic(data, to: dir.appendingPathComponent(rel))
+        let existedBefore = fm.fileExists(atPath: dir.path)
+        do {
+            try fm.createDirectory(at: dir.appendingPathComponent("src", isDirectory: true), withIntermediateDirectories: true)
+            for rel in ["package.json", "cordis.patch.yml", "src/index.js", "src/lib.js"] {
+                let data = try loadBundledTemplate(relativePath: "dsh/\(rel)")
+                try writeDataAtomic(data, to: dir.appendingPathComponent(rel))
+            }
+            _ = try runDSHPlugin(args: ["add", "link:\(dir.path)"])
+        } catch {
+            if !existedBefore {
+                try? fm.removeItem(at: dir)
+            }
+            throw error
         }
-        _ = try runDSHPlugin(args: ["add", "link:\(dir.path)"])
     }
 
     private func uninstallDSHBridge(at dir: URL) throws {

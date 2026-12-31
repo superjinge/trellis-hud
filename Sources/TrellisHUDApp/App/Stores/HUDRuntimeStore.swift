@@ -22,6 +22,9 @@ public final class HUDRuntimeStore {
     private let provider: HUDDataProvider
     private var sessionRegistry: SessionRegistry = SessionRegistry()
     private var alertedSessionTimestamps: [String: Date] = [:]
+    private var channelRefreshTask: Task<Void, Never>?
+    private var currentFocusKey: String?
+    private var currentFocusAcquiredAt: Date?
 
     private static let maxActivityHistory = 60
 
@@ -66,12 +69,13 @@ public final class HUDRuntimeStore {
     }
 
     public func refreshChannelsOnly() {
+        channelRefreshTask?.cancel()
         let currentProvider = provider
-        Task { [weak self] in
+        channelRefreshTask = Task { [weak self] in
             let latest = await Task.detached(priority: .utility) {
                 currentProvider.scanChannels()
             }.value
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.applyChannels(latest, ensureSelection: true)
         }
     }
@@ -125,17 +129,30 @@ public final class HUDRuntimeStore {
         let before = sessionRegistry.allSessionsSorted()
         sessionRegistry.prune(now: now)
         let after = sessionRegistry.allSessionsSorted()
+        let liveIds = Set(after.map(\.sessionId))
+        alertedSessionTimestamps = alertedSessionTimestamps.filter { liveIds.contains($0.key) }
         guard before != after else { return false }
-        rebuildSessionSnapshot(activeTasks: activeTasks, selectedTaskId: selectedTaskId)
+        rebuildSessionSnapshot(activeTasks: activeTasks, selectedTaskId: selectedTaskId, now: now)
         return true
     }
 
-    public func rebuildSessionSnapshot(activeTasks: [TaskSnapshot], selectedTaskId: String?) {
+    public func rebuildSessionSnapshot(
+        activeTasks: [TaskSnapshot],
+        selectedTaskId: String?,
+        now: Date = Date()
+    ) {
+        let acquiredAt = (currentFocusKey == selectedTaskId) ? currentFocusAcquiredAt : nil
         let snapshot = FocusEngine.buildFocusSnapshot(
             tasks: activeTasks,
             registry: sessionRegistry,
-            previousFocusKey: selectedTaskId
+            previousFocusKey: selectedTaskId,
+            now: now,
+            focusAcquiredAt: acquiredAt
         )
+        if currentFocusKey != snapshot.focusedTaskKey {
+            currentFocusKey = snapshot.focusedTaskKey
+            currentFocusAcquiredAt = (snapshot.focusedTaskKey != nil) ? now : nil
+        }
         let nextActivities = Array(snapshot.recentActivities.prefix(Self.maxActivityHistory))
         if activeSessions != snapshot.activeSessions {
             activeSessions = snapshot.activeSessions

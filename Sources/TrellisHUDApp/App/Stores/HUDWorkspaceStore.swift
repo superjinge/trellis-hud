@@ -31,11 +31,27 @@ public final class HUDWorkspaceStore {
     public var specs: [SpecDocument] = []
     public var gitStatus: GitStatusSnapshot?
 
-    public var selectedDocPath: String?
-    public var selectedDocContent: String = ""
-    public var isLoadingDoc: Bool = false
+    public private(set) var documentLoader = DocumentLoaderState()
+    public var documentLoadState: DocumentLoadState { documentLoader.phase }
+    public var isSelectedDocMissing: Bool { documentLoader.isMissing }
+
+    public var selectedDocPath: String? {
+        get { documentLoader.selectedPath }
+        set { documentLoader.selectedPath = newValue }
+    }
+
+    public var selectedDocContent: String {
+        get { documentLoader.content }
+        set { documentLoader.setContentOverride(newValue) }
+    }
+
+    public var isLoadingDoc: Bool {
+        get { documentLoader.isLoading }
+        set { documentLoader.setLoadingOverride(newValue) }
+    }
 
     public var selectedSpecPath: String?
+    public private(set) var specDeepLinkGeneration: Int = 0
     public var isRefreshing: Bool = false
 
     private let provider: HUDDataProvider
@@ -45,8 +61,10 @@ public final class HUDWorkspaceStore {
     private var runtimeSessionTask: Task<Void, Never>?
     private var incrementalWorkspaceTask: Task<Void, Never>?
     private var sidebarRefreshTask: Task<Void, Never>?
+    private var projectsCatalogTask: Task<Void, Never>?
+    private var docLoadTask: Task<Void, Never>?
+    private var pendingIncremental = PendingIncrementalRefresh()
     private var archivedLoadedForProject: String?
-    private var lastLoadedDocTaskDir: String?
     private var lastObservedRuntimeTaskId: String?
 
     var l10n: @MainActor () -> L10n = { L10n(language: .system) }
@@ -126,10 +144,49 @@ public final class HUDWorkspaceStore {
     }
 
     public func applyArchivedTasks(for projectPath: String?, tasks: [TaskSnapshot]) {
+        guard selectedProjectPath == projectPath else { return }
         if archivedTasks != tasks {
             archivedTasks = tasks
         }
         archivedLoadedForProject = projectPath
+    }
+
+    private func cancelTasks(for op: RefreshOperation) {
+        let set = RefreshCancellationSet.tasksToCancel(for: op)
+        if set.contains(.refreshAll) {
+            refreshTask?.cancel()
+            refreshTask = nil
+            if isRefreshing { isRefreshing = false }
+        }
+        if set.contains(.projectDetail) {
+            projectDetailTask?.cancel()
+            projectDetailTask = nil
+        }
+        if set.contains(.incremental) {
+            incrementalWorkspaceTask?.cancel()
+            incrementalWorkspaceTask = nil
+        }
+        if set.contains(.runtimeSession) {
+            runtimeSessionTask?.cancel()
+            runtimeSessionTask = nil
+        }
+        if set.contains(.git) {
+            gitRefreshTask?.cancel()
+            gitRefreshTask = nil
+        }
+        if set.contains(.sidebar) {
+            sidebarRefreshTask?.cancel()
+            sidebarRefreshTask = nil
+        }
+        if set.contains(.document) {
+            resetDocumentState()
+        }
+    }
+
+    private func resetDocumentState() {
+        docLoadTask?.cancel()
+        docLoadTask = nil
+        documentLoader.reset()
     }
 
     public func applySpecsAndGitIfCurrent(
@@ -146,32 +203,29 @@ public final class HUDWorkspaceStore {
 
     // MARK: Selection & Cross-Tab Navigation
 
-    public func selectProject(_ path: String?) {
+    public func selectProject(_ path: String?, preferredTaskDirToSelect: String? = nil) {
         guard selectedProjectPath != path else { return }
-        runtimeSessionTask?.cancel()
-        incrementalWorkspaceTask?.cancel()
-        sidebarRefreshTask?.cancel()
+        cancelTasks(for: .selectProject)
+        pendingIncremental.clearAll()
         selectedProjectPath = path
         onPersistSelectedProjectPath?(path)
+        activeTasks = []
+        specs = []
+        gitStatus = nil
         selectedTaskId = nil
         runtimeCurrentTaskId = nil
         lastObservedRuntimeTaskId = nil
-        selectedDocPath = nil
-        selectedDocContent = ""
-        lastLoadedDocTaskDir = nil
         selectedSpecPath = nil
         archivedTasks = []
         archivedLoadedForProject = nil
         onResetForProjectChange?()
-        refreshSelectedProjectDetails()
+        refreshSelectedProjectDetails(preferredTaskDirToSelect: preferredTaskDirToSelect)
     }
 
     public func selectTask(_ id: String?) {
         guard selectedTaskId != id else { return }
         selectedTaskId = id
-        selectedDocPath = nil
-        selectedDocContent = ""
-        lastLoadedDocTaskDir = nil
+        resetDocumentState()
         if let firstDoc = selectedTask?.artifacts.documentPaths.first {
             loadDocument(firstDoc)
         }
@@ -189,6 +243,7 @@ public final class HUDWorkspaceStore {
         } else {
             selectedSpecPath = specPath
         }
+        specDeepLinkGeneration += 1
         onNavigateDocsTab?(.projectSpecs)
     }
 
@@ -291,12 +346,10 @@ public final class HUDWorkspaceStore {
     // MARK: Refresh Pipeline (Equality-Guarded, Incremental FSEvents Routing)
 
     public func refreshAll(forceVersionProbe: Bool = false) {
-        refreshTask?.cancel()
-        projectDetailTask?.cancel()
-        gitRefreshTask?.cancel()
-        runtimeSessionTask?.cancel()
-        incrementalWorkspaceTask?.cancel()
-        sidebarRefreshTask?.cancel()
+        cancelTasks(for: .refreshAll)
+        projectsCatalogTask?.cancel()
+        projectsCatalogTask = nil
+        pendingIncremental.clearAll()
         if !isRefreshing { isRefreshing = true }
         let currentProvider = provider
         let roots = getRoots()
@@ -341,6 +394,7 @@ public final class HUDWorkspaceStore {
                     provider: currentProvider,
                     projectPath: targetProject,
                     preferredTaskId: preferredTaskId,
+                    preferredTaskDirToSelect: nil,
                     shouldLoadHistory: shouldLoadHistory,
                     historyQuery: query
                 )
@@ -355,29 +409,37 @@ public final class HUDWorkspaceStore {
                 return
             }
 
-            self.applyWorkspaceScanResult(workspace, projectPath: targetProject, historyQuery: query)
+            self.applyWorkspaceScanResult(
+                workspace,
+                projectPath: targetProject,
+                historyQuery: query,
+                preferredTaskDirToSelect: nil
+            )
             if self.selectedSpecPath == nil || !self.specs.contains(where: { $0.relativePath == self.selectedSpecPath }) {
                 self.selectedSpecPath = self.specs.first?.relativePath
             }
 
-            if let docPath = self.selectedDocPath ?? self.selectedTask?.artifacts.documentPaths.first {
+            let candidateDoc: String? = {
+                if let current = self.selectedDocPath,
+                   let docs = self.selectedTask?.artifacts.documentPaths,
+                   docs.contains(current) {
+                    return current
+                }
+                return self.selectedTask?.artifacts.documentPaths.first
+            }()
+            if let docPath = candidateDoc {
                 self.loadDocument(docPath, silentIfSamePath: true)
             } else {
-                if self.selectedDocPath != nil { self.selectedDocPath = nil }
-                if !self.selectedDocContent.isEmpty { self.selectedDocContent = "" }
-                self.lastLoadedDocTaskDir = nil
+                self.resetDocumentState()
             }
 
             if self.isRefreshing { self.isRefreshing = false }
         }
     }
 
-    public func refreshSelectedProjectDetails() {
-        projectDetailTask?.cancel()
-        gitRefreshTask?.cancel()
-        runtimeSessionTask?.cancel()
-        incrementalWorkspaceTask?.cancel()
-        sidebarRefreshTask?.cancel()
+    public func refreshSelectedProjectDetails(preferredTaskDirToSelect: String? = nil) {
+        cancelTasks(for: .projectDetails)
+        pendingIncremental.clearAll()
         let currentProvider = provider
         let targetProject = selectedProjectPath
         let preferredTaskId = selectedTaskId
@@ -390,6 +452,7 @@ public final class HUDWorkspaceStore {
                     provider: currentProvider,
                     projectPath: targetProject,
                     preferredTaskId: preferredTaskId,
+                    preferredTaskDirToSelect: preferredTaskDirToSelect,
                     shouldLoadHistory: shouldLoadHistory,
                     historyQuery: query
                 )
@@ -397,10 +460,17 @@ public final class HUDWorkspaceStore {
             guard !Task.isCancelled, let self else { return }
             guard self.selectedProjectPath == targetProject else { return }
 
-            self.applyWorkspaceScanResult(workspace, projectPath: targetProject, historyQuery: query)
+            self.applyWorkspaceScanResult(
+                workspace,
+                projectPath: targetProject,
+                historyQuery: query,
+                preferredTaskDirToSelect: preferredTaskDirToSelect
+            )
             self.selectedSpecPath = self.specs.first?.relativePath
             if let doc = self.selectedTask?.artifacts.documentPaths.first {
                 self.loadDocument(doc)
+            } else {
+                self.resetDocumentState()
             }
         }
     }
@@ -408,7 +478,8 @@ public final class HUDWorkspaceStore {
     func applyWorkspaceScanResult(
         _ workspace: ProjectWorkspaceScanResult,
         projectPath: String?,
-        historyQuery: String
+        historyQuery: String,
+        preferredTaskDirToSelect: String? = nil
     ) {
         if activeTasks != workspace.activeTasks { activeTasks = workspace.activeTasks }
         if archivedTasks != workspace.archivedTasks { archivedTasks = workspace.archivedTasks }
@@ -431,8 +502,13 @@ public final class HUDWorkspaceStore {
         lastObservedRuntimeTaskId = runtimeTaskId
 
         let availableIds = activeTasks.map(\.id)
+        let preferredDirMatchId = preferredTaskDirToSelect.flatMap { target in
+            activeTasks.first(where: { $0.dir == target || $0.record.id == target })?.id
+        }
         let runtimeChanged = runtimeTaskId != nil && runtimeTaskId != previousRuntimeTaskId
-        if getAutoFollowFocus(), !getIsExpanded(), runtimeChanged, let runtimeTaskId, availableIds.contains(runtimeTaskId) {
+        if let preferredDirMatchId {
+            selectedTaskId = preferredDirMatchId
+        } else if getAutoFollowFocus(), !getIsExpanded(), runtimeChanged, let runtimeTaskId, availableIds.contains(runtimeTaskId) {
             selectedTaskId = runtimeTaskId
         } else {
             selectedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
@@ -450,6 +526,7 @@ public final class HUDWorkspaceStore {
         provider: HUDDataProvider,
         projectPath: String?,
         preferredTaskId: String?,
+        preferredTaskDirToSelect: String?,
         shouldLoadHistory: Bool,
         historyQuery: String
     ) -> ProjectWorkspaceScanResult {
@@ -458,7 +535,10 @@ public final class HUDWorkspaceStore {
         let runtimeTaskId = runtimeTaskDir.flatMap { dirName in
             rawActive.first(where: { $0.dir == dirName || $0.record.id == dirName })?.id
         }
-        let resolvedTaskId = WorkspaceSelectionPolicy.resolvedTaskId(
+        let explicitTaskId = preferredTaskDirToSelect.flatMap { target in
+            rawActive.first(where: { $0.dir == target || $0.record.id == target })?.id
+        }
+        let resolvedTaskId = explicitTaskId ?? WorkspaceSelectionPolicy.resolvedTaskId(
             preferred: preferredTaskId,
             currentTaskId: runtimeTaskId,
             availableIds: rawActive.map(\.id)
@@ -491,7 +571,7 @@ public final class HUDWorkspaceStore {
 
     public func refreshRuntimeSessionsOnly() {
         guard let targetProject = selectedProjectPath else { return }
-        runtimeSessionTask?.cancel()
+        cancelTasks(for: .runtimeSessionsOnly)
 
         runtimeSessionTask = Task { [weak self] in
             let (runtimeTaskDir, sessionsByTask) = await Task.detached(priority: .userInitiated) {
@@ -551,23 +631,26 @@ public final class HUDWorkspaceStore {
         refreshHistory shouldRefreshHistory: Bool
     ) {
         guard let targetProject = selectedProjectPath else { return }
-        incrementalWorkspaceTask?.cancel()
-        if refreshActiveTasks {
-            runtimeSessionTask?.cancel()
-        }
-        if refreshSpecsAndGit {
-            gitRefreshTask?.cancel()
-        }
+        let incoming = WorkspaceRefreshPlan(
+            refreshActiveTasks: refreshActiveTasks,
+            refreshArchivedTasks: refreshArchivedTasks,
+            refreshSpecsAndGit: refreshSpecsAndGit,
+            markHistoryDirty: markHistoryDirty,
+            refreshHistory: shouldRefreshHistory
+        )
+        pendingIncremental.enqueue(incoming)
+        let merged = pendingIncremental.plan
+        cancelTasks(for: .incremental(merged))
 
         let currentProvider = provider
         let preferredTaskId = selectedTaskId
-        let shouldScanArchive = refreshArchivedTasks || archivedLoadedForProject != targetProject
+        let shouldScanArchive = merged.refreshArchivedTasks || archivedLoadedForProject != targetProject
         let cachedArchived = archivedTasks
         let existingSpecs = specs
         let existingGit = gitStatus
 
         incrementalWorkspaceTask = Task { [weak self] in
-            if refreshActiveTasks {
+            if merged.refreshActiveTasks {
                 let result = await Task.detached(priority: .userInitiated) {
                     let rawActive = currentProvider.scanActiveTasks(targetProject)
                     let runtimeTaskDir = ProjectScanner.resolveCurrentTaskDir(projectPath: targetProject)
@@ -583,7 +666,7 @@ public final class HUDWorkspaceStore {
                         .flatMap { id in rawActive.first(where: { $0.id == id }) }?
                         .existingWorktreePath
                     let specRefs = rawActive.flatMap(\.artifacts.specRefs)
-                    let specsAndGit = refreshSpecsAndGit
+                    let specsAndGit = merged.refreshSpecsAndGit
                         ? currentProvider.scanSpecsAndGit(targetProject, preferredGitPath, specRefs)
                         : (existingSpecs, existingGit)
                     let gitEnriched = ProjectScanner.enrichTasksWithGit(
@@ -612,7 +695,7 @@ public final class HUDWorkspaceStore {
                     if self.archivedTasks != result.archived { self.archivedTasks = result.archived }
                     self.archivedLoadedForProject = targetProject
                 }
-                if refreshSpecsAndGit {
+                if merged.refreshSpecsAndGit {
                     if self.specs != result.specs { self.specs = result.specs }
                     if self.gitStatus != result.gitStatus { self.gitStatus = result.gitStatus }
                 }
@@ -639,40 +722,51 @@ public final class HUDWorkspaceStore {
                 if self.selectedSpecPath == nil || !self.specs.contains(where: { $0.relativePath == self.selectedSpecPath }) {
                     self.selectedSpecPath = self.specs.first?.relativePath
                 }
-                if let docPath = self.selectedDocPath ?? self.selectedTask?.artifacts.documentPaths.first {
+                let candidateDoc: String? = {
+                    if let current = self.selectedDocPath,
+                       let docs = self.selectedTask?.artifacts.documentPaths,
+                       docs.contains(current) {
+                        return current
+                    }
+                    return self.selectedTask?.artifacts.documentPaths.first
+                }()
+                if let docPath = candidateDoc {
                     self.loadDocument(docPath, silentIfSamePath: true)
                 } else {
-                    if self.selectedDocPath != nil { self.selectedDocPath = nil }
-                    if !self.selectedDocContent.isEmpty { self.selectedDocContent = "" }
-                    self.lastLoadedDocTaskDir = nil
+                    self.resetDocumentState()
                 }
                 if self.selectedTask?.existingWorktreePath != result.scannedWorktreePath {
                     self.refreshSpecsAndGitForSelectedTaskIfNeeded()
                 }
                 self.patchSelectedProjectSummary(projectPath: targetProject)
             } else {
-                let archived = await Task.detached(priority: .userInitiated) {
-                    currentProvider.scanArchivedTasks(targetProject)
-                }.value
-                guard !Task.isCancelled, let self else { return }
-                guard self.selectedProjectPath == targetProject else { return }
+                if merged.refreshArchivedTasks {
+                    let archived = await Task.detached(priority: .userInitiated) {
+                        currentProvider.scanArchivedTasks(targetProject)
+                    }.value
+                    guard !Task.isCancelled, let self else { return }
+                    guard self.selectedProjectPath == targetProject else { return }
 
-                if self.archivedTasks != archived { self.archivedTasks = archived }
-                self.archivedLoadedForProject = targetProject
-                let reconciled = TaskHierarchy.applyHierarchySignals(
-                    to: self.activeTasks,
-                    archivedTasks: archived
-                )
-                if self.activeTasks != reconciled { self.activeTasks = reconciled }
-                if refreshSpecsAndGit {
+                    if self.archivedTasks != archived { self.archivedTasks = archived }
+                    self.archivedLoadedForProject = targetProject
+                    let reconciled = TaskHierarchy.applyHierarchySignals(
+                        to: self.activeTasks,
+                        archivedTasks: archived
+                    )
+                    if self.activeTasks != reconciled { self.activeTasks = reconciled }
+                    self.patchSelectedProjectSummary(projectPath: targetProject)
+                }
+                guard !Task.isCancelled, let self else { return }
+                if merged.refreshSpecsAndGit {
                     self.refreshSpecsAndGitForSelectedTask(force: true)
                 }
-                self.patchSelectedProjectSummary(projectPath: targetProject)
             }
 
-            if markHistoryDirty, let self {
+            guard !Task.isCancelled, let self else { return }
+            let finished = self.pendingIncremental.takeSelectedProjectPlan() ?? merged
+            if finished.markHistoryDirty {
                 self.onMarkHistoryDirty?()
-                if shouldRefreshHistory {
+                if finished.refreshHistory {
                     self.onRefreshHistory?(self.selectedProjectPath)
                 }
             }
@@ -697,17 +791,39 @@ public final class HUDWorkspaceStore {
         }
     }
 
+    public func refreshProjectsCatalog() {
+        projectsCatalogTask?.cancel()
+        let currentProvider = provider
+        let roots = getRoots()
+        let dynamicProjects = getDynamicProjects()
+        projectsCatalogTask = Task { [weak self] in
+            let discovered = await Task.detached(priority: .utility) {
+                currentProvider.discoverProjects(roots, dynamicProjects)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.projectsCatalogTask = nil
+            if self.projects != discovered {
+                self.projects = discovered
+            }
+            self.onWatchedPathsChanged?(discovered.map { "\($0.path)/.trellis" })
+        }
+    }
+
     public func refreshSidebarProjects(paths: Set<String>) {
         guard !paths.isEmpty else { return }
+        pendingIncremental.enqueue(WorkspaceRefreshPlan(refreshSidebarProjectPaths: paths))
         let existingByPath = Dictionary(
             uniqueKeysWithValues: projects.map { (ConfigStore.normalizePath($0.path), $0) }
         )
-        let targetPaths = paths
+        let targetPaths = pendingIncremental.plan.refreshSidebarProjectPaths
             .map { ConfigStore.normalizePath($0) }
             .filter { existingByPath[$0] != nil }
-        guard !targetPaths.isEmpty else { return }
+        guard !targetPaths.isEmpty else {
+            _ = pendingIncremental.takeSidebarPaths()
+            return
+        }
 
-        sidebarRefreshTask?.cancel()
+        cancelTasks(for: .sidebarOnly)
         sidebarRefreshTask = Task { [weak self] in
             let updatedInfos = await Task.detached(priority: .utility) {
                 var infos: [String: ProjectInfo] = [:]
@@ -717,6 +833,7 @@ public final class HUDWorkspaceStore {
                 return infos
             }.value
             guard !Task.isCancelled, let self else { return }
+            _ = self.pendingIncremental.takeSidebarPaths()
 
             var nextProjects = self.projects
             var changed = false
@@ -741,7 +858,7 @@ public final class HUDWorkspaceStore {
         guard let targetProject = selectedProjectPath else { return }
         let desiredWorktree = selectedTask?.existingWorktreePath
         let desiredGitDir = desiredWorktree ?? ConfigStore.normalizePath(targetProject)
-        gitRefreshTask?.cancel()
+        cancelTasks(for: .specsAndGit)
         if !force, let current = gitStatus, current.projectPath == desiredGitDir {
             return
         }
@@ -765,34 +882,30 @@ public final class HUDWorkspaceStore {
     // MARK: Documents & Editor Actions
 
     public func loadDocument(_ relativePath: String, silentIfSamePath: Bool = false) {
-        let sameDoc = (selectedDocPath == relativePath && lastLoadedDocTaskDir == selectedTaskDirectoryPath)
-        if selectedDocPath != relativePath {
-            selectedDocPath = relativePath
-        }
-        guard let taskDir = selectedTaskDirectoryPath else {
-            if !selectedDocContent.isEmpty { selectedDocContent = "" }
-            lastLoadedDocTaskDir = nil
+        docLoadTask?.cancel()
+        docLoadTask = nil
+        let taskDir = selectedTaskDirectoryPath
+        guard let generation = documentLoader.beginLoad(
+            path: relativePath,
+            taskDir: taskDir,
+            silentIfSamePath: silentIfSamePath
+        ), let taskDir else {
             return
         }
-        if !silentIfSamePath || !sameDoc {
-            isLoadingDoc = true
-        }
         let currentProvider = provider
-        Task { [weak self] in
+        docLoadTask = Task { [weak self] in
             let content = await Task.detached(priority: .userInitiated) {
                 currentProvider.loadDocument(taskDir, relativePath)
             }.value
-            guard let self, self.selectedDocPath == relativePath, self.selectedTaskDirectoryPath == taskDir else {
-                return
-            }
-            let text = content ?? ""
-            if self.selectedDocContent != text {
-                self.selectedDocContent = text
-            }
-            self.lastLoadedDocTaskDir = taskDir
-            if self.isLoadingDoc {
-                self.isLoadingDoc = false
-            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.selectedTaskDirectoryPath == taskDir else { return }
+            self.documentLoader.completeLoad(
+                generation: generation,
+                path: relativePath,
+                taskDir: taskDir,
+                content: content
+            )
+            self.docLoadTask = nil
         }
     }
 
