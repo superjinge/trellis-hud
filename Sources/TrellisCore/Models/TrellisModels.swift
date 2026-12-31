@@ -573,6 +573,22 @@ public struct WorkflowPhaseDefinition: Sendable, Codable, Equatable, Identifiabl
     }
 }
 
+public struct WorkflowFrontmatterCapabilities: Sendable, Codable, Equatable, Hashable {
+    public var requireContextManifests: Bool?
+    public var requireBranchOnArchive: Bool?
+    public var subagents: Bool?
+
+    public init(
+        requireContextManifests: Bool? = nil,
+        requireBranchOnArchive: Bool? = nil,
+        subagents: Bool? = nil
+    ) {
+        self.requireContextManifests = requireContextManifests
+        self.requireBranchOnArchive = requireBranchOnArchive
+        self.subagents = subagents
+    }
+}
+
 public struct WorkflowDefinition: Sendable, Codable, Equatable, Hashable {
     public var id: String?
     public var sourcePath: String
@@ -580,11 +596,16 @@ public struct WorkflowDefinition: Sendable, Codable, Equatable, Hashable {
     public var inProgressFlowSummary: String?
     public var isParsedFromFile: Bool
     public var warning: String?
+    public var capabilities: WorkflowFrontmatterCapabilities
 
     /// Returns `true` when Phase 1 (`.plan`) requires context curation (`1.3`).
-    /// Fails safe to `true` if Phase 1 has no parsed steps; treats untagged `.info` step `1.3` as required
-    /// and only returns `false` when Phase 1 has parsed steps and omits `1.3` (or marks it optional/on-demand).
+    /// Honors explicit frontmatter `require_context_manifests` first; otherwise fails safe to `true`
+    /// if Phase 1 has no parsed steps, treats untagged `.info` step `1.3` as required, and only returns
+    /// `false` when Phase 1 has parsed steps and omits `1.3` (or marks it optional/on-demand).
     public var requiresContextCuration: Bool {
+        if let explicit = capabilities.requireContextManifests {
+            return explicit
+        }
         let planSteps = phases
             .filter { $0.mappedPhase == .plan }
             .flatMap(\.steps)
@@ -594,13 +615,19 @@ public struct WorkflowDefinition: Sendable, Codable, Equatable, Hashable {
         }
     }
 
+    /// Returns `true` unless workflow frontmatter explicitly sets `require_branch_on_archive: false`.
+    public var requiresBranchOnArchive: Bool {
+        capabilities.requireBranchOnArchive ?? true
+    }
+
     public init(
         id: String? = nil,
         sourcePath: String = ".trellis/workflow.md",
         phases: [WorkflowPhaseDefinition],
         inProgressFlowSummary: String? = nil,
         isParsedFromFile: Bool = false,
-        warning: String? = nil
+        warning: String? = nil,
+        capabilities: WorkflowFrontmatterCapabilities = WorkflowFrontmatterCapabilities()
     ) {
         self.id = id
         self.sourcePath = sourcePath
@@ -608,6 +635,7 @@ public struct WorkflowDefinition: Sendable, Codable, Equatable, Hashable {
         self.inProgressFlowSummary = inProgressFlowSummary
         self.isParsedFromFile = isParsedFromFile
         self.warning = warning
+        self.capabilities = capabilities
     }
 
     public static let canonicalFallback = WorkflowDefinition(

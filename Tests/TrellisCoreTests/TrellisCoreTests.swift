@@ -1510,11 +1510,13 @@ public enum TrellisCoreTestRunner {
         try testTaskActionRunnerRejectsArchiveWithoutNoCommitSupport()
         try testGoldenFixturesStayInSyncWithSiblingTrellisRepo()
         try testGoldenTaskHierarchyContract()
+        try testGoldenTaskLifecycleContract()
         try testGoldenWorktreeRootsContract()
         try testGoldenHookEventsContract()
         try testGoldenWorkflowSelectionAndUTF8Contract()
         try testGoldenSessionLifecycleContract()
         try testGoldenChannelWorkerContract()
+        try testWorkflowParserHardeningAndLifecycleAndGitSubmoduleRejection()
         try testChannelReaderBoundedLogBoundaryCases()
         try testHUDPresentationOverlayAndEscapeInvariants()
         try testHUDPresentationAnimationHoverAndModeTransitions()
@@ -2011,27 +2013,37 @@ public enum TrellisCoreTestRunner {
             "Main repo specs must match worktree modified files, got \(govDirty.specs[0].matchedModifiedFiles)"
         )
 
-        // Missing gitPath must safely fall back to mainRepo
-        let govFallback = SpecAndGitAnalyzer.analyzeGovernance(
+        // Missing explicit gitPath must NOT fall back to mainRepo
+        let missingWorktree = tmp.appendingPathComponent("does-not-exist").path
+        let govMissing = SpecAndGitAnalyzer.analyzeGovernance(
             projectPath: mainRepo.path,
-            gitPath: tmp.appendingPathComponent("does-not-exist").path
+            gitPath: missingWorktree
         )
-        try expect(govFallback.gitStatus.branch == "main", "Missing gitPath should fall back to mainRepo")
+        try expect(govMissing.gitStatus.isValidRepository == false, "Missing explicit gitPath must remain invalid, not fall back to mainRepo")
+        try expect(govMissing.gitStatus.isWorktree == false, "Missing explicit gitPath must report isWorktree == false")
+        try expect(govMissing.gitStatus.changes.isEmpty, "Missing explicit gitPath must report empty changes")
+        try expect(
+            govMissing.gitStatus.projectPath == ConfigStore.normalizePath(missingWorktree),
+            "Missing explicit gitPath must preserve requested path, got \(govMissing.gitStatus.projectPath)"
+        )
+        try expect(govMissing.specs.count == 1 && govMissing.specs[0].matchedModifiedFiles.isEmpty, "Missing worktree must not match mainRepo dirty files")
 
-        // Existing non-git directory must NOT pretend to be a clean git repository; must fall back to mainRepo
+        // Existing non-git directory must NOT fall back to mainRepo
         let nonGitDir = tmp.appendingPathComponent("plain-notes-dir", isDirectory: true)
         try FileManager.default.createDirectory(at: nonGitDir, withIntermediateDirectories: true)
         let govNonGit = SpecAndGitAnalyzer.analyzeGovernance(
             projectPath: mainRepo.path,
             gitPath: nonGitDir.path
         )
-        try expect(govNonGit.gitStatus.isValidRepository == true, "Fallback mainRepo must be a valid git repository")
-        try expect(govNonGit.gitStatus.branch == "main", "Non-git worktree path should fall back to mainRepo, got \(govNonGit.gitStatus.branch ?? "nil")")
+        try expect(govNonGit.gitStatus.isValidRepository == false, "Non-git explicit gitPath must remain invalid, not fall back to mainRepo")
+        try expect(govNonGit.gitStatus.isWorktree == false, "Non-git explicit gitPath must report isWorktree == false")
+        try expect(govNonGit.gitStatus.changes.isEmpty, "Non-git explicit gitPath must report empty changes")
         try expect(
-            govNonGit.gitStatus.projectPath == ConfigStore.normalizePath(mainRepo.path),
-            "Non-git fallback should report mainRepo path, got \(govNonGit.gitStatus.projectPath)"
+            govNonGit.gitStatus.projectPath == ConfigStore.normalizePath(nonGitDir.path),
+            "Non-git explicit gitPath must report non-git path, got \(govNonGit.gitStatus.projectPath)"
         )
 
+        let mainGitStatus = SpecAndGitAnalyzer.captureGitStatus(projectPath: mainRepo.path)
         let nonGitTask = TaskSnapshot(
             projectName: "main-repo",
             projectPath: mainRepo.path,
@@ -2046,7 +2058,7 @@ public enum TrellisCoreTestRunner {
             phase: .execute,
             worktreeExists: true
         )
-        let nonGitEnriched = ProjectScanner.enrichTasksWithGit([nonGitTask], gitStatus: govNonGit.gitStatus, projectPath: mainRepo.path)
+        let nonGitEnriched = ProjectScanner.enrichTasksWithGit([nonGitTask], gitStatus: mainGitStatus, projectPath: mainRepo.path)
         try expect(nonGitEnriched[0].isTaskBranchClean == nil, "Non-git worktree must leave isTaskBranchClean nil, not falsely clean")
 
         // Verify applyGitSignals directly ignores an invalid non-git GitStatusSnapshot
@@ -2054,7 +2066,7 @@ public enum TrellisCoreTestRunner {
         try expect(invalidSnapshot.isValidRepository == false, "Empty GitStatusSnapshot without branch/detached HEAD must be invalid")
         let directApplied = ProjectScanner.applyGitSignals(
             to: [nonGitTask],
-            gitStatus: govNonGit.gitStatus,
+            gitStatus: mainGitStatus,
             worktreeGitStatuses: [nonGitDir.path: invalidSnapshot]
         )
         try expect(directApplied[0].isTaskBranchClean == nil, "applyGitSignals must ignore invalid non-git snapshot")
@@ -2354,6 +2366,199 @@ public enum TrellisCoreTestRunner {
         ).filter { $0.platform == .pi }
         try expect(envSessions.contains(where: { $0.id == "from-tilde-env" }), "PI_CODING_AGENT_DIR=~/... must expand against homeDirectory")
     }
+
+    public static func testWorkflowParserHardeningAndLifecycleAndGitSubmoduleRejection() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("trellis-hud-sm04-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // 1. Unclosed [workflow-state:...] and [trellis-continuation] emit warnings, merged on fallback
+        let unclosedStateMd = """
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]`
+        [workflow-state:in_progress]
+        Flow: Implement -> Check
+        """
+        let unclosedStateDef = WorkflowParser.parseWorkflow(
+            markdown: unclosedStateMd,
+            workflowId: "broken-state",
+            sourcePath: ".trellis/workflows/broken-state.md"
+        )
+        try expect(
+            unclosedStateDef.warning?.contains("Unclosed [workflow-state:in_progress]") == true,
+            "Expected unclosed workflow-state warning, got \(String(describing: unclosedStateDef.warning))"
+        )
+        try expect(unclosedStateDef.inProgressFlowSummary == "Implement -> Check", "Flow summary should still parse")
+
+        let unclosedContMd = """
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]`
+        [trellis-continuation]
+        Continue working
+        """
+        let unclosedContDef = WorkflowParser.parseWorkflow(
+            markdown: unclosedContMd,
+            workflowId: "broken-cont",
+            sourcePath: ".trellis/workflows/broken-cont.md"
+        )
+        try expect(
+            unclosedContDef.warning?.contains("Unclosed [trellis-continuation]") == true,
+            "Expected unclosed continuation warning, got \(String(describing: unclosedContDef.warning))"
+        )
+
+        let wfProject = tmp.appendingPathComponent("wf-proj", isDirectory: true)
+        try fm.createDirectory(at: wfProject.appendingPathComponent(".trellis", isDirectory: true), withIntermediateDirectories: true)
+        try unclosedStateMd.write(
+            to: wfProject.appendingPathComponent(".trellis/workflow.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let (mergedDef, mergedWarn) = WorkflowParser.resolveWorkflowDefinition(
+            projectPath: wfProject.path,
+            taskWorkflow: "missing-pin",
+            developerWorkflow: nil,
+            configWorkflow: nil
+        )
+        try expect(
+            mergedWarn?.contains("missing-pin") == true && mergedWarn?.contains("Unclosed [workflow-state:in_progress]") == true,
+            "Expected merged pin + parse warning, got \(String(describing: mergedWarn))"
+        )
+        try expect(mergedDef.warning == mergedWarn, "Definition warning must match returned warning")
+
+        // 2. WorkflowParser UTF-8 safe truncation across >512 KiB CJK boundary
+        let bigWfProject = tmp.appendingPathComponent("big-wf-proj", isDirectory: true)
+        try fm.createDirectory(at: bigWfProject.appendingPathComponent(".trellis", isDirectory: true), withIntermediateDirectories: true)
+        let header = """
+        ---
+        require_context_manifests: false
+        ---
+        ## Phase Index
+        ### Phase 1: Plan
+        - 1.0 Create task `[required · once]`
+        [workflow-state:in_progress]
+        Flow:
+        """
+        let padCount = (512 * 1024) - header.utf8.count - 1
+        let filler = String(repeating: "a", count: padCount) + "你好世界"
+        try Data((header + filler).utf8).write(to: bigWfProject.appendingPathComponent(".trellis/workflow.md"))
+        let (bigDef, _) = WorkflowParser.resolveWorkflowDefinition(
+            projectPath: bigWfProject.path,
+            taskWorkflow: nil,
+            developerWorkflow: nil,
+            configWorkflow: nil
+        )
+        try expect(bigDef.capabilities.requireContextManifests == false, "Big workflow frontmatter must still parse")
+        try expect(bigDef.inProgressFlowSummary != nil, "Big workflow should still parse inProgressFlowSummary")
+        try expect(
+            !(bigDef.inProgressFlowSummary?.contains("\u{FFFD}") ?? true),
+            "UTF-8 truncation at 512 KiB must not emit replacement char U+FFFD"
+        )
+
+        // 3. recordCommit with nil cleanliness stays .execute and keeps step 3.4 .active
+        let (unknownCleanPhase, _) = ProjectScanner.inferWorkflowPhase(
+            status: "in_progress",
+            archived: false,
+            artifacts: TaskArtifacts(hasPrd: true),
+            checklist: [],
+            recordCommit: "abc1234",
+            isTaskBranchClean: nil
+        )
+        try expect(unknownCleanPhase == .execute, "recordCommit with nil cleanliness must stay .execute, got \(unknownCleanPhase)")
+
+        let (cleanPhase, _) = ProjectScanner.inferWorkflowPhase(
+            status: "in_progress",
+            archived: false,
+            artifacts: TaskArtifacts(hasPrd: true),
+            checklist: [],
+            recordCommit: "abc1234",
+            isTaskBranchClean: true
+        )
+        try expect(cleanPhase == .finish, "recordCommit with clean branch must promote to .finish, got \(cleanPhase)")
+
+        let unknownCleanFinishTask = TaskSnapshot(
+            projectName: "demo",
+            projectPath: tmp.path,
+            dir: "12-31-commit-nil",
+            record: TaskRecord(id: "12-31-commit-nil", title: "Commit Nil", status: "in_progress", commit: "abc1234"),
+            phase: .finish,
+            isTaskBranchClean: nil
+        )
+        try expect(
+            WorkflowParser.evaluateStepStates(for: unknownCleanFinishTask)["3.4"] == .active,
+            "Step 3.4 must stay .active when record.commit exists with nil cleanliness"
+        )
+        var cleanFinishTask = unknownCleanFinishTask
+        cleanFinishTask.isTaskBranchClean = true
+        try expect(
+            WorkflowParser.evaluateStepStates(for: cleanFinishTask)["3.4"] == .done,
+            "Step 3.4 must be .done when record.commit exists and branch is clean"
+        )
+
+        // 4. Unified umbrella check in evaluateStepStates (whitespace children vs reverse parent link)
+        let whitespaceChildTask = TaskSnapshot(
+            projectName: "demo",
+            projectPath: tmp.path,
+            dir: "12-31-ws-parent",
+            record: TaskRecord(id: "12-31-ws-parent", title: "WS", status: "planning", children: ["   ", ""]),
+            phase: .plan,
+            artifacts: TaskArtifacts(hasPrd: true, hasImplContextManifest: true, hasCheckContextManifest: true)
+        )
+        try expect(
+            WorkflowParser.evaluateStepStates(for: whitespaceChildTask)["1.3"] == .active,
+            "Whitespace-only children must not be treated as umbrella"
+        )
+
+        let reverseParentTask = TaskSnapshot(
+            projectName: "demo",
+            projectPath: tmp.path,
+            dir: "12-31-rev-parent",
+            record: TaskRecord(id: "12-31-rev-parent", title: "Rev Parent", status: "planning", children: []),
+            phase: .plan,
+            artifacts: TaskArtifacts(hasPrd: true, hasImplContextManifest: true, hasCheckContextManifest: true)
+        )
+        let reverseChildTask = TaskSnapshot(
+            projectName: "demo",
+            projectPath: tmp.path,
+            dir: "12-31-rev-child",
+            record: TaskRecord(id: "12-31-rev-child", title: "Rev Child", status: "planning", parent: "12-31-rev-parent"),
+            phase: .plan
+        )
+        let revSteps = WorkflowParser.evaluateStepStates(for: reverseParentTask, allTasks: [reverseParentTask, reverseChildTask])
+        try expect(revSteps["1.3"] == .optional, "Reverse parent link must mark umbrella step 1.3 .optional")
+        try expect(revSteps["1.4"] == .active, "Reverse parent link must mark umbrella step 1.4 .active")
+
+        // 5. SpecAndGitAnalyzer.captureGitStatus rejects git submodule `.git` file
+        let superRepo = tmp.appendingPathComponent("super-repo", isDirectory: true)
+        let subRepo = superRepo.appendingPathComponent("sub", isDirectory: true)
+        let subGitDir = superRepo.appendingPathComponent(".git/modules/sub", isDirectory: true)
+        try fm.createDirectory(at: superRepo, withIntermediateDirectories: true)
+        try fm.createDirectory(at: subRepo, withIntermediateDirectories: true)
+        try fm.createDirectory(at: subGitDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        func runGit(_ args: [String], cwd: String) throws {
+            let res = SubprocessRunner.run(executable: "/usr/bin/git", arguments: args, currentDirectory: cwd, timeoutSeconds: 5.0)
+            guard res.succeeded else {
+                throw Failure(message: "git \(args.joined(separator: " ")) failed: \(res.stderr)")
+            }
+        }
+
+        try runGit(["init", "-b", "main"], cwd: superRepo.path)
+        try runGit(["init", "--separate-git-dir", subGitDir.path, "-b", "main"], cwd: subRepo.path)
+        // Rewrite to the relative submodule pointer layout (`gitdir: ../.git/modules/sub`).
+        try "gitdir: ../.git/modules/sub\n".write(
+            to: subRepo.appendingPathComponent(".git"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let subStatus = SpecAndGitAnalyzer.captureGitStatus(projectPath: subRepo.path)
+        try expect(subStatus.isValidRepository == true, "Submodule fixture should be a valid git repository")
+        try expect(subStatus.isWorktree == false, "Submodule must NOT be classified as a linked worktree")
+        try expect(subStatus.worktreePath == nil, "Submodule must have nil worktreePath")
+    }
 }
 
 #if canImport(Testing)
@@ -2503,5 +2708,9 @@ public enum TrellisCoreTestRunner {
 
 @Test func antigravityAndPiEndToEndParsingAndMemoryScoping() throws {
     try TrellisCoreTestRunner.testAntigravityAndPiEndToEndParsingAndMemoryScoping()
+}
+
+@Test func workflowParserHardeningAndLifecycleAndGitSubmoduleRejection() throws {
+    try TrellisCoreTestRunner.testWorkflowParserHardeningAndLifecycleAndGitSubmoduleRejection()
 }
 #endif

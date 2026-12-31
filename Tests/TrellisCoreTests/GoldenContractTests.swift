@@ -274,6 +274,111 @@ extension TrellisCoreTestRunner {
         }
     }
 
+    public static func testGoldenTaskLifecycleContract() throws {
+        let obj = try loadGoldenJSON("task-lifecycle-v1.json")
+        let project = "/tmp/golden-lifecycle"
+
+        // 1. phaseProjectionCases
+        let phaseCases = obj["phaseProjectionCases"] as? [[String: Any]] ?? []
+        try assertGolden(!phaseCases.isEmpty, "Missing phaseProjectionCases")
+        for c in phaseCases {
+            let id = c["id"] as? String ?? "?"
+            let status = c["status"] as? String ?? "planning"
+            let archived = c["archived"] as? Bool ?? false
+            let hasPrd = c["hasPrd"] as? Bool ?? false
+            let recordCommit: String? = (c["recordCommit"] is NSNull) ? nil : (c["recordCommit"] as? String)
+            let isTaskBranchClean: Bool? = (c["isTaskBranchClean"] is NSNull) ? nil : (c["isTaskBranchClean"] as? Bool)
+            let expectedPhase = c["expectedSwiftPhase"] as? String ?? ""
+
+            let (gotPhase, _) = ProjectScanner.inferWorkflowPhase(
+                status: status,
+                archived: archived,
+                artifacts: TaskArtifacts(hasPrd: hasPrd),
+                checklist: [],
+                recordCommit: recordCommit,
+                isTaskBranchClean: isTaskBranchClean
+            )
+            try assertGolden(
+                gotPhase.rawValue == expectedPhase,
+                "phaseProjection(\(id)): expected \(expectedPhase), got \(gotPhase.rawValue)"
+            )
+        }
+
+        // 2. childrenProgressCases
+        let progressCases = obj["childrenProgressCases"] as? [[String: Any]] ?? []
+        try assertGolden(!progressCases.isEmpty, "Missing childrenProgressCases")
+        for c in progressCases {
+            let id = c["id"] as? String ?? "?"
+            let children = c["children"] as? [String] ?? []
+            let activeStatuses = c["activeStatuses"] as? [String: String] ?? [:]
+            let archivedNames = c["archivedNames"] as? [String] ?? []
+            let expectedCompleted = c["expectedCompleted"] as? Int ?? -1
+            let expectedTotal = c["expectedTotal"] as? Int ?? -1
+
+            let parentSnap = TaskSnapshot(
+                projectName: "demo",
+                projectPath: project,
+                dir: "12-00-parent",
+                record: TaskRecord(id: "12-00-parent", title: "Parent", status: "planning", children: children)
+            )
+            var allTasks = [parentSnap]
+            for (name, st) in activeStatuses {
+                allTasks.append(
+                    TaskSnapshot(
+                        projectName: "demo",
+                        projectPath: project,
+                        dir: name,
+                        archived: false,
+                        record: TaskRecord(id: name, title: name, status: st)
+                    )
+                )
+            }
+            for name in archivedNames {
+                allTasks.append(
+                    TaskSnapshot(
+                        projectName: "demo",
+                        projectPath: project,
+                        dir: "archive/2026-12/\(name)",
+                        archived: true,
+                        record: TaskRecord(id: name, title: name, status: "completed")
+                    )
+                )
+            }
+
+            let got = TaskHierarchy.childrenProgress(for: parentSnap, in: allTasks)
+            let expected = TaskChildrenProgress(completed: expectedCompleted, total: expectedTotal)
+            try assertGolden(got == expected, "childrenProgress(\(id)): expected \(expected), got \(String(describing: got))")
+        }
+
+        // 3. startEligibilityCases
+        let startCases = obj["startEligibilityCases"] as? [[String: Any]] ?? []
+        try assertGolden(!startCases.isEmpty, "Missing startEligibilityCases")
+        for c in startCases {
+            let id = c["id"] as? String ?? "?"
+            let status = c["status"] as? String ?? "planning"
+            let archived = c["archived"] as? Bool ?? false
+            let allowed = c["allowed"] as? Bool ?? false
+            let (phase, _) = ProjectScanner.inferWorkflowPhase(
+                status: status,
+                archived: archived,
+                artifacts: TaskArtifacts(),
+                checklist: []
+            )
+            let snap = TaskSnapshot(
+                projectName: "demo",
+                projectPath: project,
+                dir: "12-99-\(id)",
+                archived: archived,
+                record: TaskRecord(id: "12-99-\(id)", title: id, status: status),
+                phase: phase
+            )
+            if archived {
+                try assertGolden(phase == .archive, "startEligibility(\(id)): archived task must project to .archive, got \(phase)")
+            }
+            try assertGolden(snap.isDone == !allowed, "startEligibility(\(id)): expected isDone=\(!allowed), got \(snap.isDone)")
+        }
+    }
+
     public static func testGoldenWorkflowSelectionAndUTF8Contract() throws {
         let obj = try loadGoldenJSON("workflow-selection-v1.json")
         let fm = FileManager.default
@@ -332,6 +437,45 @@ extension TrellisCoreTestRunner {
             let gotHex = hexString(truncated)
             try assertGolden(gotHex == expectedHex, "utf8(\(id)): expected \(expectedHex), got \(gotHex)")
             try assertGolden(String(data: truncated, encoding: .utf8) != nil, "utf8(\(id)): invalid UTF-8 output")
+        }
+
+        let capabilityCases = obj["capabilityCases"] as? [[String: Any]] ?? []
+        try assertGolden(!capabilityCases.isEmpty, "Missing capabilityCases")
+        for cc in capabilityCases {
+            let id = cc["id"] as? String ?? "?"
+            let markdown = cc["markdown"] as? String ?? ""
+            let expFm = cc["expectedSwiftFrontmatter"] as? [String: Any] ?? [:]
+            let expReqCtx: Bool? = (expFm["requireContextManifests"] is NSNull) ? nil : (expFm["requireContextManifests"] as? Bool)
+            let expReqBranch: Bool? = (expFm["requireBranchOnArchive"] is NSNull) ? nil : (expFm["requireBranchOnArchive"] as? Bool)
+            let expSubagents: Bool? = (expFm["subagents"] is NSNull) ? nil : (expFm["subagents"] as? Bool)
+            let expRequiresCtx = cc["expectedSwiftRequiresContextCuration"] as? Bool ?? true
+            let expRequiresBranch = cc["expectedSwiftRequiresBranchOnArchive"] as? Bool ?? true
+
+            let def = WorkflowParser.parseWorkflow(
+                markdown: markdown,
+                workflowId: id,
+                sourcePath: ".trellis/workflows/\(id).md"
+            )
+            try assertGolden(
+                def.capabilities.requireContextManifests == expReqCtx,
+                "capability(\(id)): requireContextManifests expected \(String(describing: expReqCtx)), got \(String(describing: def.capabilities.requireContextManifests))"
+            )
+            try assertGolden(
+                def.capabilities.requireBranchOnArchive == expReqBranch,
+                "capability(\(id)): requireBranchOnArchive expected \(String(describing: expReqBranch)), got \(String(describing: def.capabilities.requireBranchOnArchive))"
+            )
+            try assertGolden(
+                def.capabilities.subagents == expSubagents,
+                "capability(\(id)): subagents expected \(String(describing: expSubagents)), got \(String(describing: def.capabilities.subagents))"
+            )
+            try assertGolden(
+                def.requiresContextCuration == expRequiresCtx,
+                "capability(\(id)): requiresContextCuration expected \(expRequiresCtx), got \(def.requiresContextCuration)"
+            )
+            try assertGolden(
+                def.requiresBranchOnArchive == expRequiresBranch,
+                "capability(\(id)): requiresBranchOnArchive expected \(expRequiresBranch), got \(def.requiresBranchOnArchive)"
+            )
         }
     }
 
@@ -758,6 +902,10 @@ extension TrellisCoreTestRunner {
 
 @Test func goldenTaskHierarchyContract() throws {
     try TrellisCoreTestRunner.testGoldenTaskHierarchyContract()
+}
+
+@Test func goldenTaskLifecycleContract() throws {
+    try TrellisCoreTestRunner.testGoldenTaskLifecycleContract()
 }
 
 @Test func goldenWorktreeRootsContract() throws {

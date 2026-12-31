@@ -996,7 +996,7 @@ public enum ProjectScanner: Sendable {
                 && !hasIncompleteChecklist
                 && committedOnBranchCount > 0
                 && isTaskBranchClean == true
-            let recordedCommitAndClean = hasRecordedCommit && isTaskBranchClean != false
+            let recordedCommitAndClean = hasRecordedCommit && isTaskBranchClean == true
             if branchCommittedAndClean || recordedCommitAndClean {
                 return (.finish, workflowWarning)
             }

@@ -372,25 +372,26 @@ public enum SpecAndGitAnalyzer: Sendable {
         timeoutSeconds: Double = 3.0
     ) -> SpecGovernanceReport {
         let normalizedProject = ConfigStore.normalizePath(projectPath)
-        let effectiveGitPath: String
-        if let resolvedGit = ConfigStore.resolvePath(gitPath, relativeTo: normalizedProject) {
+        let resolvedGit = ConfigStore.resolvePath(gitPath, relativeTo: normalizedProject)
+        let explicitGitRequested = resolvedGit != nil && resolvedGit != normalizedProject
+        let effectiveGitPath = resolvedGit ?? normalizedProject
+
+        let gitStatus: GitStatusSnapshot
+        if explicitGitRequested {
             var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: resolvedGit, isDirectory: &isDir), isDir.boolValue {
-                effectiveGitPath = resolvedGit
+            if FileManager.default.fileExists(atPath: effectiveGitPath, isDirectory: &isDir), isDir.boolValue {
+                gitStatus = captureGitStatus(projectPath: effectiveGitPath, timeoutSeconds: timeoutSeconds)
             } else {
-                effectiveGitPath = normalizedProject
+                gitStatus = GitStatusSnapshot(projectPath: effectiveGitPath, isWorktree: false, capturedAt: Date())
             }
         } else {
-            effectiveGitPath = normalizedProject
-        }
-
-        var gitStatus = captureGitStatus(projectPath: effectiveGitPath, timeoutSeconds: timeoutSeconds)
-        if effectiveGitPath != normalizedProject && !gitStatus.isValidRepository {
             gitStatus = captureGitStatus(projectPath: normalizedProject, timeoutSeconds: timeoutSeconds)
         }
+
+        let modifiedFiles = gitStatus.isValidRepository ? gitStatus.modifiedPaths : []
         let specs = scanSpecs(
             projectPath: projectPath,
-            modifiedFiles: gitStatus.modifiedPaths,
+            modifiedFiles: modifiedFiles,
             referencedSpecPaths: referencedSpecPaths
         )
 
@@ -401,7 +402,7 @@ public enum SpecAndGitAnalyzer: Sendable {
             }
         }
 
-        let uncovered = gitStatus.modifiedPaths.filter { path in
+        let uncovered = modifiedFiles.filter { path in
             let norm = normalizeRelPath(path)
             if norm.hasPrefix(".trellis/") { return false }
             return !covered.contains(norm)
@@ -787,8 +788,13 @@ public enum SpecAndGitAnalyzer: Sendable {
     private static func detectWorktree(projectPath: String, timeoutSeconds: Double) -> (Bool, String?) {
         let dotGit = (projectPath as NSString).appendingPathComponent(".git")
         var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDir), !isDir.boolValue {
-            return (true, projectPath)
+        if FileManager.default.fileExists(atPath: dotGit, isDirectory: &isDir) {
+            if !isDir.boolValue {
+                return WorktreeResolver.resolveMainWorktreeRoot(for: projectPath) != nil
+                    ? (true, projectPath)
+                    : (false, nil)
+            }
+            return (false, nil)
         }
 
         guard let out = runGit(
@@ -800,9 +806,16 @@ public enum SpecAndGitAnalyzer: Sendable {
         }
         let lines = out.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard lines.count >= 2 else { return (false, nil) }
-        let gitDir = URL(fileURLWithPath: lines[0], relativeTo: URL(fileURLWithPath: projectPath)).standardizedFileURL.path
-        let commonDir = URL(fileURLWithPath: lines[1], relativeTo: URL(fileURLWithPath: projectPath)).standardizedFileURL.path
+        let gitDir = ConfigStore.normalizePath(
+            URL(fileURLWithPath: lines[0], relativeTo: URL(fileURLWithPath: projectPath)).standardizedFileURL.path
+        )
+        let commonDir = ConfigStore.normalizePath(
+            URL(fileURLWithPath: lines[1], relativeTo: URL(fileURLWithPath: projectPath)).standardizedFileURL.path
+        )
         if gitDir != commonDir {
+            if gitDir.contains("/.git/modules/") || WorktreeResolver.resolveMainWorktreeRoot(for: projectPath) == nil {
+                return (false, nil)
+            }
             return (true, projectPath)
         }
         return (false, nil)

@@ -86,7 +86,7 @@ struct FlowTabView: View {
     private func pipelineCard(task: TaskSnapshot, l10n: L10n) -> some View {
         let definition = task.workflowDefinition
         let phases = definition.phases.isEmpty ? WorkflowDefinition.canonicalFallback.phases : definition.phases
-        let stepStates = WorkflowParser.evaluateStepStates(for: task)
+        let stepStates = WorkflowParser.evaluateStepStates(for: task, allTasks: store.allProjectTasks)
         let activePhaseDef = phases.first(where: { $0.mappedPhase == task.phase }) ?? phases.last
         let inspectedPhaseDef: WorkflowPhaseDefinition? = {
             if case .pinned(let id) = stepDisplayMode {

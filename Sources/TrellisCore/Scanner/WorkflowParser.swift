@@ -28,7 +28,8 @@ public enum WorkflowParser: Sendable {
             } else if let variantPath = existingVariantPath(projectPath: normalizedProject, workflowId: rawPin),
                       let markdown = readLimitedUTF8(path: variantPath) {
                 let relPath = ".trellis/workflows/\(rawPin).md"
-                return (parseWorkflow(markdown: markdown, workflowId: rawPin, sourcePath: relPath), nil)
+                let def = parseWorkflow(markdown: markdown, workflowId: rawPin, sourcePath: relPath)
+                return (def, def.warning)
             } else {
                 warning = "Workflow '\(rawPin)' not found at .trellis/workflows/\(rawPin).md; falling back to default workflow"
             }
@@ -43,16 +44,18 @@ public enum WorkflowParser: Sendable {
             else { continue }
             let relPath = ".trellis/workflows/\(id).md"
             var def = parseWorkflow(markdown: markdown, workflowId: id, sourcePath: relPath)
-            def.warning = warning
-            return (def, warning)
+            let combinedWarning = mergeWarnings(warning, def.warning)
+            def.warning = combinedWarning
+            return (def, combinedWarning)
         }
 
         // 4. Global `.trellis/workflow.md`
         let globalPath = (normalizedProject as NSString).appendingPathComponent(".trellis/workflow.md")
         if let markdown = readLimitedUTF8(path: globalPath) {
             var def = parseWorkflow(markdown: markdown, workflowId: nil, sourcePath: ".trellis/workflow.md")
-            def.warning = warning
-            return (def, warning)
+            let combinedWarning = mergeWarnings(warning, def.warning)
+            def.warning = combinedWarning
+            return (def, combinedWarning)
         }
 
         var fallback = WorkflowDefinition.canonicalFallback
@@ -64,6 +67,68 @@ public enum WorkflowParser: Sendable {
         !id.isEmpty && id.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
     }
 
+    // MARK: - Frontmatter Capabilities (Parity with Trellis `workflow_syntax.py`)
+
+    /// Extracts leading YAML frontmatter capability booleans and returns the remaining markdown body.
+    /// Supports UTF-8 BOM, `---` / `...` closing delimiters, inline ` #` comments outside quotes,
+    /// matching outer quotes, and YAML boolean scalars (`true/yes/on/1`, `false/no/off/0`).
+    /// Unclosed or absent frontmatter returns empty capabilities and the original markdown untouched.
+    static func parseFrontmatterCapabilities(
+        from markdown: String
+    ) -> (capabilities: WorkflowFrontmatterCapabilities, body: String) {
+        let withoutBOM = markdown.hasPrefix("\u{FEFF}") ? String(markdown.dropFirst()) : markdown
+        let normalized = withoutBOM
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        guard let first = lines.first, first.trimmingCharacters(in: .whitespaces) == "---" else {
+            return (WorkflowFrontmatterCapabilities(), markdown)
+        }
+
+        var closeIndex: Int?
+        for idx in 1..<lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed == "---" || trimmed == "..." {
+                closeIndex = idx
+                break
+            }
+        }
+        guard let closeIdx = closeIndex else {
+            return (WorkflowFrontmatterCapabilities(), markdown)
+        }
+
+        var capabilities = WorkflowFrontmatterCapabilities()
+        for rawLine in lines[1..<closeIdx] {
+            let stripped = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !stripped.isEmpty,
+                  !stripped.hasPrefix("#"),
+                  let colonIdx = stripped.firstIndex(of: ":") else {
+                continue
+            }
+            let key = String(stripped[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+            let rawValue = String(stripped[stripped.index(after: colonIdx)...])
+            switch key {
+            case "require_context_manifests":
+                if let parsed = parseYAMLScalarBool(rawValue) {
+                    capabilities.requireContextManifests = parsed
+                }
+            case "require_branch_on_archive":
+                if let parsed = parseYAMLScalarBool(rawValue) {
+                    capabilities.requireBranchOnArchive = parsed
+                }
+            case "subagents":
+                if let parsed = parseYAMLScalarBool(rawValue) {
+                    capabilities.subagents = parsed
+                }
+            default:
+                continue
+            }
+        }
+
+        let body = lines[(closeIdx + 1)...].joined(separator: "\n")
+        return (capabilities, body)
+    }
+
     // MARK: - Markdown Parsing (`## Phase Index`)
 
     /// Parses phases, steps, and the `[workflow-state:in_progress]` `Flow:` line from a Trellis workflow markdown document.
@@ -72,7 +137,8 @@ public enum WorkflowParser: Sendable {
         workflowId: String?,
         sourcePath: String
     ) -> WorkflowDefinition {
-        let lines = markdown.components(separatedBy: .newlines)
+        let (capabilities, body) = parseFrontmatterCapabilities(from: markdown)
+        let lines = body.components(separatedBy: .newlines)
 
         // Locate `## Phase Index` slice (stops at next `## ` heading)
         var startIndex: Int?
@@ -108,7 +174,12 @@ public enum WorkflowParser: Sendable {
             sectionLines = lines[start..<endIndex]
         } else {
             // Fallback for custom workflows without `## Phase Index`: scan whole document for `## Phase N:`
-            return parseFromTopLevelPhaseHeadings(lines: lines, workflowId: workflowId, sourcePath: sourcePath)
+            return parseFromTopLevelPhaseHeadings(
+                lines: lines,
+                workflowId: workflowId,
+                sourcePath: sourcePath,
+                capabilities: capabilities
+            )
         }
 
         var phases: [WorkflowPhaseDefinition] = []
@@ -196,13 +267,24 @@ public enum WorkflowParser: Sendable {
             }
         }
 
+        var parseWarnings: [String] = []
+        if let unclosedTag = activeWorkflowStateTag {
+            parseWarnings.append("Unclosed [workflow-state:\(unclosedTag)] block in \(sourcePath)")
+        }
+        if inContinuationBlock {
+            parseWarnings.append("Unclosed [trellis-continuation] block in \(sourcePath)")
+        }
+        let parseWarning = parseWarnings.isEmpty ? nil : parseWarnings.joined(separator: "; ")
+
         guard !phases.isEmpty else {
             return WorkflowDefinition(
                 id: workflowId,
                 sourcePath: sourcePath,
                 phases: WorkflowDefinition.canonicalFallback.phases,
                 inProgressFlowSummary: inProgressFlowSummary,
-                isParsedFromFile: false
+                isParsedFromFile: false,
+                warning: parseWarning,
+                capabilities: capabilities
             )
         }
 
@@ -211,19 +293,24 @@ public enum WorkflowParser: Sendable {
             sourcePath: sourcePath,
             phases: phases,
             inProgressFlowSummary: inProgressFlowSummary,
-            isParsedFromFile: true
+            isParsedFromFile: true,
+            warning: parseWarning,
+            capabilities: capabilities
         )
     }
 
     // MARK: - Honest Durable Step State Evaluation
 
     /// Evaluates each parsed workflow step using only durable filesystem/git facts (never fabricates completion).
-    public static func evaluateStepStates(for task: TaskSnapshot) -> [String: WorkflowStepState] {
+    public static func evaluateStepStates(
+        for task: TaskSnapshot,
+        allTasks: [TaskSnapshot] = []
+    ) -> [String: WorkflowStepState] {
         var states: [String: WorkflowStepState] = [:]
         let isArchived = task.archived
         let hasRecordedCommit = !(task.record.commit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let isCommittedAndClean = (task.committedOnBranchCount > 0 && task.isTaskBranchClean == true)
-            || (hasRecordedCommit && task.isTaskBranchClean != false)
+            || (hasRecordedCommit && task.isTaskBranchClean == true)
 
         let implChecklist = task.checklist.filter { $0.sourceFile == "implement.md" }
         let allImplChecklistDone = !implChecklist.isEmpty && implChecklist.allSatisfy(\.isCompleted)
@@ -269,7 +356,7 @@ public enum WorkflowParser: Sendable {
             // Current phase step-by-step evaluation
             switch mapped {
             case .plan:
-                let isUmbrella = !task.record.children.isEmpty
+                let isUmbrella = TaskHierarchy.isUmbrellaParent(task, in: allTasks)
                 let requiresContext = task.workflowDefinition.requiresContextCuration && !isUmbrella
                 let needsContextCuration = requiresContext
                     && (task.artifacts.hasImplContextManifest || task.artifacts.hasCheckContextManifest)
@@ -368,14 +455,71 @@ public enum WorkflowParser: Sendable {
 
     private static func readLimitedUTF8(path: String) -> String? {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-        let slice = data.count > maxWorkflowBytes ? data.prefix(maxWorkflowBytes) : data[...]
-        return String(data: Data(slice), encoding: .utf8) ?? String(decoding: slice, as: UTF8.self)
+        let slice = data.count > maxWorkflowBytes
+            ? ProjectScanner.truncateUTF8(data, maxBytes: maxWorkflowBytes)
+            : data
+        return String(data: slice, encoding: .utf8) ?? String(decoding: slice, as: UTF8.self)
+    }
+
+    private static func mergeWarnings(_ first: String?, _ second: String?) -> String? {
+        switch (first, second) {
+        case (nil, nil): return nil
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (let a?, let b?): return "\(a); \(b)"
+        }
+    }
+
+    private static func stripInlineComment(_ value: String) -> String {
+        var inQuote: Character?
+        var idx = value.startIndex
+        while idx < value.endIndex {
+            let ch = value[idx]
+            if let q = inQuote {
+                if ch == q {
+                    inQuote = nil
+                }
+            } else if ch == "\"" || ch == "'" {
+                inQuote = ch
+            } else if ch == "#" {
+                if idx == value.startIndex || value[value.index(before: idx)].isWhitespace {
+                    return String(value[..<idx])
+                }
+            }
+            idx = value.index(after: idx)
+        }
+        return value
+    }
+
+    private static func unquoteScalar(_ value: String) -> String {
+        guard value.count >= 2,
+              let first = value.first,
+              let last = value.last,
+              first == last,
+              first == "\"" || first == "'" else {
+            return value
+        }
+        return String(value.dropFirst().dropLast())
+    }
+
+    private static func parseYAMLScalarBool(_ raw: String) -> Bool? {
+        let stripped = stripInlineComment(raw).trimmingCharacters(in: .whitespaces)
+        let cleaned = unquoteScalar(stripped).trimmingCharacters(in: .whitespaces).lowercased()
+        switch cleaned {
+        case "true", "yes", "on", "1":
+            return true
+        case "false", "no", "off", "0":
+            return false
+        default:
+            return nil
+        }
     }
 
     private static func parseFromTopLevelPhaseHeadings(
         lines: [String],
         workflowId: String?,
-        sourcePath: String
+        sourcePath: String,
+        capabilities: WorkflowFrontmatterCapabilities
     ) -> WorkflowDefinition {
         var phases: [WorkflowPhaseDefinition] = []
         var seenPhaseIds = Set<String>()
@@ -430,7 +574,8 @@ public enum WorkflowParser: Sendable {
                 sourcePath: sourcePath,
                 phases: WorkflowDefinition.canonicalFallback.phases,
                 inProgressFlowSummary: nil,
-                isParsedFromFile: false
+                isParsedFromFile: false,
+                capabilities: capabilities
             )
         }
 
@@ -439,7 +584,8 @@ public enum WorkflowParser: Sendable {
             sourcePath: sourcePath,
             phases: phases,
             inProgressFlowSummary: nil,
-            isParsedFromFile: true
+            isParsedFromFile: true,
+            capabilities: capabilities
         )
     }
 
