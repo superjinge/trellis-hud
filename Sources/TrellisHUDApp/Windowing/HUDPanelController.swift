@@ -67,6 +67,7 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
     private var resizeStartMouse: NSPoint?
     private var resizeStartFrame: NSRect?
     private var trackingAreaRef: NSTrackingArea?
+    private var didSetResizeCursor: Bool = false
 
     public required init(rootView: Content) {
         super.init(rootView: rootView)
@@ -109,10 +110,17 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
         updateCursor(for: edges)
     }
 
+    public func resetResizeCursorIfNeeded() {
+        if didSetResizeCursor {
+            NSCursor.arrow.set()
+            didSetResizeCursor = false
+        }
+    }
+
     public override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
         if activeResizeEdges.isEmpty {
-            NSCursor.arrow.set()
+            resetResizeCursorIfNeeded()
         }
     }
 
@@ -220,7 +228,10 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
             resizeStartMouse = nil
             resizeStartFrame = nil
             onResizeStateChanged?(false)
-            NSCursor.arrow.set()
+            if didSetResizeCursor {
+                NSCursor.arrow.set()
+                didSetResizeCursor = false
+            }
             if let window {
                 onWorkbenchResized?(window.frame.size)
             }
@@ -262,6 +273,10 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
 
     private func updateCursor(for edges: HUDResizeEdges) {
         if edges.isEmpty {
+            if didSetResizeCursor {
+                NSCursor.arrow.set()
+                didSetResizeCursor = false
+            }
             return
         }
         let horizontal = edges.contains(.left) || edges.contains(.right)
@@ -273,6 +288,7 @@ public final class FirstMouseHostingView<Content: View>: NSHostingView<Content> 
         } else if vertical {
             NSCursor.resizeUpDown.set()
         }
+        didSetResizeCursor = true
     }
 }
 
@@ -507,6 +523,7 @@ public final class HUDPanelController: NSObject, NSWindowDelegate {
             if panel.styleMask.contains(.resizable) {
                 panel.styleMask.remove(.resizable)
             }
+            hostingView.resetResizeCursorIfNeeded()
             panel.minSize = NSSize(width: 40, height: 24)
             panel.maxSize = NSSize(width: 4000, height: 4000)
         }

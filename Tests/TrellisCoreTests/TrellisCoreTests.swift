@@ -1122,7 +1122,10 @@ public enum TrellisCoreTestRunner {
         """
         try agyTranscript.write(to: agyDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
 
-        let piDir = fakeHome.appendingPathComponent(".pi/agent/sessions/--demo--", isDirectory: true)
+        var encodedRepo = repoPath
+        if encodedRepo.hasPrefix("/") { encodedRepo.removeFirst() }
+        encodedRepo = "--" + encodedRepo.replacingOccurrences(of: "/", with: "-") + "--"
+        let piDir = fakeHome.appendingPathComponent(".pi/agent/sessions/\(encodedRepo)", isDirectory: true)
         try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
         let piTranscript = """
         {"type":"session","version":3,"id":"pi-sess-1","timestamp":"2026-12-09T06:00:00Z","cwd":"\(repoPath)"}
@@ -1482,6 +1485,7 @@ public enum TrellisCoreTestRunner {
         try testCLIResolverSemVerSortAndStrictConflictExtraction()
         try testVerifyOnlyWorkflowPlanningStepsAndNoFalseContextWarning()
         try testWorktreeGitSignalsAndGovernanceIntegration()
+        try testAntigravityAndPiEndToEndParsingAndMemoryScoping()
         try testWorktreeResolverDualRootSymlinkDiscoveryConfigAndBoundary()
         try testWorktreeResolverSubmoduleExclusionAndMissingCommonDirFallback()
         try testWorktreeFamilyRealGitWorktree()
@@ -2057,6 +2061,270 @@ public enum TrellisCoreTestRunner {
         try expect(enriched[0].isTaskBranchClean == true, "Expected clean worktree branch even when main repo is dirty")
         try expect(enriched[0].phase == .finish, "Clean committed worktree task should promote to .finish, got \(enriched[0].phase)")
     }
+
+    public static func testAntigravityAndPiEndToEndParsingAndMemoryScoping() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-hud-agy-pi-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer {
+            MemoryReader.clearCache()
+            try? fm.removeItem(at: tmp)
+        }
+
+        let plainRepo = tmp.appendingPathComponent("plain-repo", isDirectory: true)
+        let repoA = tmp.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = tmp.appendingPathComponent("repo-b", isDirectory: true)
+        try fm.createDirectory(at: plainRepo, withIntermediateDirectories: true)
+        try fm.createDirectory(at: repoA.appendingPathComponent(".trellis/tasks"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: repoB.appendingPathComponent(".trellis/tasks"), withIntermediateDirectories: true)
+
+        // 1. Multi-workspace Antigravity: non-Trellis ws[0] + Trellis ws[1] selects ws[1]
+        let pickTrellisPayload = """
+        {
+          "conversationId": "agy-mw-1",
+          "hookEventName": "PreInvocation",
+          "workspacePaths": ["\(plainRepo.path)", "\(repoA.path)"]
+        }
+        """
+        let pickTrellis = try HookEventParser.parsePayload(pickTrellisPayload, overrides: HookOverrides(agent: "antigravity"))
+        try expect(
+            pickTrellis.project == ConfigStore.normalizePath(repoA.path),
+            "Expected Trellis workspace repoA, got \(pickTrellis.project)"
+        )
+
+        // 2. Multi-workspace Antigravity: target file path in ws[1] wins over Trellis ws[0]
+        let fileInB = repoB.appendingPathComponent("Sources/App.swift").path
+        let targetBPayload = """
+        {
+          "conversationId": "agy-mw-2",
+          "hookEventName": "PostToolUse",
+          "workspacePaths": ["\(repoA.path)", "\(repoB.path)"],
+          "toolCall": { "name": "edit_file", "args": { "Path": "\(fileInB)" } }
+        }
+        """
+        let targetB = try HookEventParser.parsePayload(targetBPayload, overrides: HookOverrides(agent: "antigravity"))
+        try expect(
+            targetB.project == ConfigStore.normalizePath(repoB.path),
+            "Expected target file workspace repoB, got \(targetB.project)"
+        )
+
+        // 3. Antigravity invoke_subagent + swarm & Pi trellis_subagent classification/descriptions
+        let invokePayload = """
+        {
+          "conversationId": "agy-sub-1",
+          "hookEventName": "PostToolUse",
+          "workspacePaths": ["\(repoA.path)"],
+          "toolCall": {
+            "name": "invoke_subagent",
+            "args": { "TypeName": "trellis-check", "Role": "Quality Reviewer", "Prompt": "Review diff" }
+          }
+        }
+        """
+        let invokeEvt = try HookEventParser.parsePayload(invokePayload, overrides: HookOverrides(agent: "antigravity"))
+        try expect(invokeEvt.action == .check, "invoke_subagent trellis-check should classify as .check, got \(String(describing: invokeEvt.action))")
+        try expect(invokeEvt.toolInput?.description == "Quality Reviewer (trellis-check)", "Unexpected invoke description: \(String(describing: invokeEvt.toolInput?.description))")
+
+        let swarmPayload = """
+        {
+          "conversationId": "agy-swarm-1",
+          "hookEventName": "PostToolUse",
+          "workspacePaths": ["\(repoA.path)"],
+          "toolCall": {
+            "name": "swarm",
+            "args": { "action": "add", "name": "impl-1", "brief": "Implement fix" }
+          }
+        }
+        """
+        let swarmEvt = try HookEventParser.parsePayload(swarmPayload, overrides: HookOverrides(agent: "antigravity"))
+        try expect(swarmEvt.action == .swarm, "swarm should classify as .swarm")
+        try expect(swarmEvt.toolInput?.description == "swarm add: impl-1", "Unexpected swarm description: \(String(describing: swarmEvt.toolInput?.description))")
+
+        let piSubPayload = """
+        {
+          "session_id": "pi-sub-1",
+          "hook_event_name": "PreToolUse",
+          "cwd": "\(repoA.path)",
+          "tool_name": "trellis_subagent",
+          "tool_input": { "agent": "implement", "prompt": "Write code" }
+        }
+        """
+        let piSubEvt = try HookEventParser.parsePayload(piSubPayload, overrides: HookOverrides(agent: "pi"))
+        try expect(piSubEvt.action == .implement, "trellis_subagent implement should classify as .implement, got \(String(describing: piSubEvt.action))")
+
+        // 4. PostToolUse is_error: true marks activity .failed while keeping session .working;
+        //    nested tool_response.is_error also parses; terminal Stop with is_error marks .failed;
+        //    same-second non-terminal event must NOT overwrite Stop.
+        let errPayload = """
+        {
+          "session_id": "pi-err-1",
+          "hook_event_name": "PostToolUse",
+          "cwd": "\(repoA.path)",
+          "tool_name": "bash",
+          "tool_response": { "is_error": true }
+        }
+        """
+        let errEvt = try HookEventParser.parsePayload(errPayload, overrides: HookOverrides(agent: "pi"), now: 1_700_000_010)
+        try expect(errEvt.isError == true, "Expected nested tool_response.is_error == true")
+        var registry = SessionRegistry()
+        registry.apply(errEvt)
+        try expect(registry.sessions["pi-err-1"]?.status == .working, "Transient PostToolUse error must keep session .working")
+        try expect(registry.recentActivities.last?.outcome == .failed, "Transient PostToolUse error must mark activity .failed")
+
+        let stopErrEvt = HookEvent(
+            sessionId: "pi-err-1",
+            agentKind: "pi",
+            project: repoA.path,
+            eventName: "Stop",
+            isError: true,
+            timestamp: 1_700_000_012
+        )
+        registry.apply(stopErrEvt)
+        try expect(registry.sessions["pi-err-1"]?.status == .failed, "Terminal Stop with isError must derive .failed")
+
+        let latePreEvt = HookEvent(
+            sessionId: "pi-err-1",
+            agentKind: "pi",
+            project: repoA.path,
+            eventName: "PreToolUse",
+            toolName: "bash",
+            timestamp: 1_700_000_012
+        )
+        try expect(registry.apply(latePreEvt) == false, "Same-second non-terminal event must not overwrite Stop")
+        try expect(registry.sessions["pi-err-1"]?.status == .failed, "Session status must remain .failed after rejected same-second event")
+
+        // Non-swarm manage_task with {action, name} must NOT be labeled "swarm ..."
+        let manageTaskPayload = """
+        {
+          "conversationId": "agy-mt-1",
+          "workspacePaths": ["file://\(repoA.path)", "file://\(repoB.path)"],
+          "hookEventName": "PreToolUse",
+          "toolCall": {
+            "name": "manage_task",
+            "args": { "action": "kill", "name": "bg-1" }
+          }
+        }
+        """
+        let mtEvt = try HookEventParser.parsePayload(manageTaskPayload, overrides: HookOverrides(agent: "antigravity"))
+        try expect(mtEvt.toolInput?.description == nil, "Non-swarm manage_task must not synthesize swarm description, got \(mtEvt.toolInput?.description ?? "nil")")
+
+        // Legacy HookEvent JSON without isError still decodes
+        let legacyJSON = #"{"sessionId":"s1","project":"/tmp","eventName":"Stop","timestamp":100}"#
+        let decodedLegacy = try JSONDecoder().decode(HookEvent.self, from: Data(legacyJSON.utf8))
+        try expect(decodedLegacy.isError == false, "Legacy HookEvent should default isError to false")
+
+        // 5. MemoryReader.scanPiSessions: direct --<encoded-cwd>-- scoping past >60 unrelated sessions,
+        //    empty-session skip (even with explicitTitle), symlinked project dir, ~ expansion honoring homeDirectory,
+        //    and injected environment dictionary (zero global setenv/unsetenv races).
+        let fakeHome = tmp.appendingPathComponent("home", isDirectory: true)
+        let defaultSessions = fakeHome.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+        let customGlobalDir = fakeHome.appendingPathComponent(".pi/agent/custom-sessions", isDirectory: true)
+        let customProjectDir = repoA.appendingPathComponent(".pi/local-sessions", isDirectory: true)
+        let tildeAgentDir = fakeHome.appendingPathComponent("alt-pi-agent", isDirectory: true)
+        try fm.createDirectory(at: defaultSessions, withIntermediateDirectories: true)
+        try fm.createDirectory(at: customGlobalDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: customProjectDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: tildeAgentDir.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+
+        // Write 65 newer unrelated sessions so naive global prefix(60) would drop repoA's session
+        let unrelatedDir = defaultSessions.appendingPathComponent("--tmp-unrelated-noise--", isDirectory: true)
+        try fm.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+        let newerDate = Date(timeIntervalSince1970: 1_800_000_000)
+        for i in 0..<65 {
+            let f = unrelatedDir.appendingPathComponent("2026-12-01_noise-\(i).jsonl")
+            let content = """
+            {"type":"session","id":"noise-\(i)","cwd":"/tmp/unrelated-noise","timestamp":"2026-12-01T00:00:00Z"}
+            {"type":"message","message":{"role":"user","content":"noise \(i)"}}
+            """
+            try content.write(to: f, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: newerDate], ofItemAtPath: f.path)
+        }
+
+        let normRepoA = ConfigStore.normalizePath(repoA.path)
+        var strippedRepoA = normRepoA
+        if strippedRepoA.hasPrefix("/") { strippedRepoA.removeFirst() }
+        let encodedRepoA = "--" + strippedRepoA.replacingOccurrences(of: "/", with: "-") + "--"
+        let targetPiDir = defaultSessions.appendingPathComponent(encodedRepoA, isDirectory: true)
+        try fm.createDirectory(at: targetPiDir, withIntermediateDirectories: true)
+
+        let oldDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let validTarget = targetPiDir.appendingPathComponent("2025-01-01_target-ok.jsonl")
+        try """
+        {"type":"session","id":"target-ok","cwd":"\(normRepoA)","timestamp":"2025-01-01T00:00:00Z"}
+        {"type":"session_info","name":"Keep Me"}
+        {"type":"session_info","name":"   "}
+        {"type":"message","message":{"role":"user","content":"Real prompt"}}
+        """.write(to: validTarget, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: validTarget.path)
+
+        let emptyTarget = targetPiDir.appendingPathComponent("2025-01-01_target-empty.jsonl")
+        try """
+        {"type":"session","id":"target-empty","cwd":"\(normRepoA)","timestamp":"2025-01-01T00:00:00Z"}
+        {"type":"session_info","name":"Title Only Empty"}
+        """.write(to: emptyTarget, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: newerDate], ofItemAtPath: emptyTarget.path)
+
+        // Symlinked repo path variant
+        let symlinkRepoA = tmp.appendingPathComponent("repo-a-link", isDirectory: false)
+        try fm.createSymbolicLink(atPath: symlinkRepoA.path, withDestinationPath: repoA.path)
+        var lexSym = URL(fileURLWithPath: symlinkRepoA.path).standardizedFileURL.path
+        if lexSym.hasPrefix("/") { lexSym.removeFirst() }
+        let encodedSym = "--" + lexSym.replacingOccurrences(of: "/", with: "-") + "--"
+        let symPiDir = defaultSessions.appendingPathComponent(encodedSym, isDirectory: true)
+        try fm.createDirectory(at: symPiDir, withIntermediateDirectories: true)
+        try """
+        {"type":"session","id":"from-symlink-dir","cwd":"\(symlinkRepoA.path)","timestamp":"2026-01-15T00:00:00Z"}
+        {"type":"message","message":{"role":"user","content":"Symlinked repo session"}}
+        """.write(to: symPiDir.appendingPathComponent("s.jsonl"), atomically: true, encoding: .utf8)
+
+        // Global and project settings.json custom sessionDir entries (using ~ for global to test homeDirectory honoring)
+        try #"{"sessionDir":"~/.pi/agent/custom-sessions"}"#.write(
+            to: fakeHome.appendingPathComponent(".pi/agent/settings.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try #"{"sessionDir":"local-sessions"}"#.write(
+            to: repoA.appendingPathComponent(".pi/settings.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try """
+        {"type":"session","id":"from-global-custom","cwd":"\(normRepoA)","timestamp":"2026-02-01T00:00:00Z"}
+        {"type":"message","message":{"role":"user","content":"Global custom root session"}}
+        """.write(to: customGlobalDir.appendingPathComponent("g.jsonl"), atomically: true, encoding: .utf8)
+        try """
+        {"type":"session","id":"from-proj-custom","cwd":"\(normRepoA)","timestamp":"2026-03-01T00:00:00Z"}
+        {"type":"message","message":{"role":"user","content":"Project custom root session"}}
+        """.write(to: customProjectDir.appendingPathComponent("p.jsonl"), atomically: true, encoding: .utf8)
+
+        let piSessions = MemoryReader.scanLocalSessions(
+            projectPath: symlinkRepoA.path,
+            limit: 20,
+            homeDirectory: fakeHome.path,
+            environment: [:]
+        ).filter { $0.platform == .pi }
+        let ids = Set(piSessions.map(\.id))
+        try expect(ids.contains("target-ok"), "Expected target-ok past 65 unrelated sessions, got \(ids)")
+        try expect(piSessions.first(where: { $0.id == "target-ok" })?.title == "Keep Me", "Empty session_info must not wipe title")
+        try expect(!ids.contains("target-empty"), "Zero-dialogue Pi session must be skipped even with explicitTitle")
+        try expect(ids.contains("from-symlink-dir"), "Expected session from lexical symlink --<encoded-cwd>-- dir, got \(ids)")
+        try expect(ids.contains("from-global-custom"), "Expected global settings.json ~/ sessionDir session")
+        try expect(ids.contains("from-proj-custom"), "Expected project .pi/settings.json sessionDir session")
+
+        // Verify PI_CODING_AGENT_DIR="~/alt-pi-agent" honors homeDirectory override (not real $HOME)
+        let altPiDir = tildeAgentDir.appendingPathComponent("sessions/\(encodedRepoA)", isDirectory: true)
+        try fm.createDirectory(at: altPiDir, withIntermediateDirectories: true)
+        try """
+        {"type":"session","id":"from-tilde-env","cwd":"\(normRepoA)","timestamp":"2026-04-01T00:00:00Z"}
+        {"type":"message","message":{"role":"user","content":"Tilde env session"}}
+        """.write(to: altPiDir.appendingPathComponent("t.jsonl"), atomically: true, encoding: .utf8)
+        let envSessions = MemoryReader.scanLocalSessions(
+            projectPath: repoA.path,
+            limit: 20,
+            homeDirectory: fakeHome.path,
+            environment: ["PI_CODING_AGENT_DIR": "~/alt-pi-agent"]
+        ).filter { $0.platform == .pi }
+        try expect(envSessions.contains(where: { $0.id == "from-tilde-env" }), "PI_CODING_AGENT_DIR=~/... must expand against homeDirectory")
+    }
 }
 
 #if canImport(Testing)
@@ -2202,5 +2470,9 @@ public enum TrellisCoreTestRunner {
 
 @Test func worktreeGitSignalsAndGovernanceIntegration() throws {
     try TrellisCoreTestRunner.testWorktreeGitSignalsAndGovernanceIntegration()
+}
+
+@Test func antigravityAndPiEndToEndParsingAndMemoryScoping() throws {
+    try TrellisCoreTestRunner.testAntigravityAndPiEndToEndParsingAndMemoryScoping()
 }
 #endif

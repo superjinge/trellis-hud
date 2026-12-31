@@ -14,6 +14,8 @@
  *   before_agent_start     -> UserPromptSubmit  (activity = user prompt)
  *   tool_call              -> PreToolUse        (activity = tool input)
  *   tool_execution_end     -> PostToolUse       (activity settling)
+ *   agent_end              -> Stop
+ *   session_shutdown       -> SessionEnd
  *
  * The executable path is resolved lazily so the extension never throws when
  * Trellis Card is not installed.
@@ -69,12 +71,15 @@ function card(): string | null {
   return cardBin;
 }
 
+const fallbackSessionKey = `pi_${hashStr(`${process.pid}:${Date.now()}:${Math.random()}`)}`;
+
 /* ── Session identity ─────────────────────────────────────────────────── */
 
 /**
  * Authoritative Pi session key, following upstream Trellis contextKey():
- * native session id first, then env, then session file path. Never a
- * process-wide singleton pointer (prevents cross-window contamination).
+ * native session id first, then env, then session file path, then a stable
+ * per-process fallback (prevents both cross-window contamination and ghost
+ * sessions per tool call).
  */
 function resolveSessionKey(ctx: any): string {
   const gid =
@@ -91,7 +96,7 @@ function resolveSessionKey(ctx: any): string {
   const file =
     ctx?.sessionManager?.getSessionFile?.() || process.env.PI_SESSION_FILE || "";
   if (file) return `pi_transcript_${hashStr(String(file))}`;
-  return `pi_${hashStr(String(Date.now()))}`;
+  return fallbackSessionKey;
 }
 
 /* ── Project root ─────────────────────────────────────────────────────── */
@@ -183,16 +188,74 @@ function findTrellisRoot(start: string): string {
         return mainRoot;
       }
     } catch {
-      return start;
+      return "";
     }
     const parent = dirname(cur);
-    if (parent === cur) return start; /* 到根目录，停止 */
+    if (parent === cur) return ""; /* 到根目录，停止 */
     cur = parent;
   }
-  return start;
+  return "";
 }
 
-/* ── Delivery ─────────────────────────────────────────────────────────── */
+/* ── Delivery (bounded FIFO queue preserves event ordering) ──────────── */
+
+const MAX_PENDING_EVENTS = 32;
+interface QueuedEvent {
+  bin: string;
+  eventName: string;
+  payloadLine: string;
+}
+
+const deliveryQueue: QueuedEvent[] = [];
+let deliveryInFlight = false;
+
+function isTerminalEventName(eventName: string): boolean {
+  return eventName === "Stop" || eventName === "SessionEnd";
+}
+
+function drainDeliveryQueue() {
+  if (deliveryInFlight) return;
+  const next = deliveryQueue.shift();
+  if (!next) return;
+
+  deliveryInFlight = true;
+  let settled = false;
+  let timer: any = null;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    deliveryInFlight = false;
+    drainDeliveryQueue();
+  };
+
+  try {
+    const child = spawn(next.bin, ["hook", "--agent", "pi"], {
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+    });
+    child.on("error", finish);
+    child.on("close", finish);
+    child.stdin.on("error", finish);
+    child.stdin.write(next.payloadLine);
+    child.stdin.end();
+    timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+      finish();
+    }, 2000);
+    if (timer && typeof timer.unref === "function") timer.unref();
+  } catch {
+    /* non-fatal: extension must never break Pi */
+    finish();
+  }
+}
 
 function send(eventName: string, payload: Record<string, unknown>, ctx: any) {
   const bin = card();
@@ -209,27 +272,23 @@ function send(eventName: string, payload: Record<string, unknown>, ctx: any) {
     timestamp: Math.floor(Date.now() / 1000),
   };
 
-  try {
-    const child = spawn(bin, ["hook", "--agent", "pi"], {
-      stdio: ["pipe", "ignore", "ignore"],
-      windowsHide: true,
-    });
-    child.on("error", () => {
-      /* trellis-card not installed -> silent, never disturb Pi */
-    });
-    child.stdin.write(JSON.stringify(body) + "\n");
-    child.stdin.end();
-    const timer: any = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-    }, 2000);
-    if (timer && typeof timer.unref === "function") timer.unref();
-  } catch {
-    /* non-fatal: extension must never break Pi */
+  if (deliveryQueue.length >= MAX_PENDING_EVENTS) {
+    const dropIdx = deliveryQueue.findIndex((item) => !isTerminalEventName(item.eventName));
+    if (dropIdx >= 0) {
+      deliveryQueue.splice(dropIdx, 1);
+    } else if (!isTerminalEventName(eventName)) {
+      return;
+    } else {
+      deliveryQueue.shift();
+    }
   }
+
+  deliveryQueue.push({
+    bin,
+    eventName,
+    payloadLine: JSON.stringify(body) + "\n",
+  });
+  drainDeliveryQueue();
 }
 
 function hashStr(s: string): string {
@@ -241,6 +300,8 @@ function hashStr(s: string): string {
 /* ── Events ───────────────────────────────────────────────────────────── */
 
 export default function (pi: any) {
+  if (process.env.TRELLIS_SUBAGENT_CHILD === "1") return;
+
   pi.on?.("session_start", (event: any, ctx: any) => {
     send("SessionStart", { reason: event?.reason || "startup" }, ctx);
   });
@@ -260,22 +321,53 @@ export default function (pi: any) {
       (typeof event?.tool_name === "string" && event.tool_name) ||
       "";
     const input = event?.input ?? event?.toolInput ?? {};
+    const toolInput: Record<string, unknown> =
+      typeof input === "object" && input !== null
+        ? { ...input }
+        : { text: String(input) };
+    if (toolName === "trellis_subagent") {
+      if (typeof toolInput.agent === "string" && !toolInput.subagentType) {
+        toolInput.subagentType = toolInput.agent;
+      }
+      if (
+        typeof toolInput.prompt === "string" &&
+        !toolInput.description &&
+        typeof toolInput.agent === "string"
+      ) {
+        toolInput.description = `trellis_subagent: ${toolInput.agent}`;
+      }
+    } else if (toolName === "copy" || toolName === "move") {
+      const dest = toolInput.to ?? toolInput.dest ?? toolInput.destination;
+      if (typeof dest === "string" && dest.trim()) {
+        toolInput.filePath = dest.trim();
+      } else if (
+        !String(toolInput.file_path ?? "").trim() &&
+        !String(toolInput.filePath ?? "").trim() &&
+        !String(toolInput.path ?? "").trim() &&
+        typeof toolInput.target === "string" &&
+        toolInput.target.trim()
+      ) {
+        toolInput.filePath = toolInput.target.trim();
+      }
+    } else if (
+      !String(toolInput.file_path ?? "").trim() &&
+      !String(toolInput.filePath ?? "").trim() &&
+      !String(toolInput.path ?? "").trim()
+    ) {
+      const target = toolInput.target ?? toolInput.to ?? toolInput.dest ?? toolInput.destination;
+      if (typeof target === "string" && target.trim()) {
+        toolInput.filePath = target.trim();
+      }
+    }
     const command =
-      (typeof input === "object" &&
-        input !== null &&
-        typeof input.command === "string"
-        ? input.command
-        : "") ||
+      (typeof toolInput.command === "string" ? toolInput.command : "") ||
       (typeof input === "string" ? input : "") ||
       "";
     send(
       "PreToolUse",
       {
         tool_name: toolName,
-        tool_input:
-          typeof input === "object" && input !== null
-            ? input
-            : { text: String(input) },
+        tool_input: toolInput,
         command,
       },
       ctx,
@@ -287,5 +379,13 @@ export default function (pi: any) {
     const toolName =
       (typeof event?.toolName === "string" && event.toolName) || "";
     send("PostToolUse", { tool_name: toolName, is_error: Boolean(event?.isError) }, ctx);
+  });
+
+  pi.on?.("agent_end", (_event: any, ctx: any) => {
+    send("Stop", {}, ctx);
+  });
+
+  pi.on?.("session_shutdown", (_event: any, ctx: any) => {
+    send("SessionEnd", {}, ctx);
   });
 }

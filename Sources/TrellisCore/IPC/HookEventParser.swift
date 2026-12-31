@@ -100,10 +100,20 @@ public enum HookEventParser {
         "trellis-decompose": .decompose,
     ]
 
-    public static func classifyTool(toolName: String, command: String, skill: String) -> TrellisAction? {
+    public static func classifyTool(
+        toolName: String,
+        command: String,
+        skill: String,
+        toolInput: ToolActivityInput? = nil
+    ) -> TrellisAction? {
         let trimmedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines)
         if let action = nativeToolToAction[trimmedTool] {
             return action
+        }
+        if trimmedTool == "invoke_subagent" || trimmedTool == "trellis_subagent" {
+            if let action = actionForSubagentType(toolInput?.subagentType) {
+                return action
+            }
         }
         let trimmedSkill = skill.trimmingCharacters(in: .whitespacesAndNewlines)
         if let action = skillToAction[trimmedSkill] {
@@ -128,6 +138,19 @@ public enum HookEventParser {
             }
         }
         return nil
+    }
+
+    private static func actionForSubagentType(_ raw: String?) -> TrellisAction? {
+        guard let lower = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty else {
+            return nil
+        }
+        switch lower {
+        case "trellis-implement", "implement": return .implement
+        case "trellis-check", "check": return .check
+        case "trellis-research", "research": return .research
+        default: return nil
+        }
     }
 
     private static func actionForTaskSubcommand(_ subcommand: String) -> TrellisAction? {
@@ -161,6 +184,23 @@ public enum HookEventParser {
         return nil
     }
 
+    private static let subagentToolNames: Set<String> = [
+        "invoke_subagent",
+        "trellis_subagent",
+        "swarm",
+        "agent",
+        "subagent",
+        "task",
+    ]
+
+    public static func isSubagentOrSwarmTool(_ toolName: String?) -> Bool {
+        guard let lower = toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty else {
+            return false
+        }
+        return subagentToolNames.contains(lower)
+    }
+
     public static func parsePayload(
         _ input: String,
         overrides: HookOverrides = HookOverrides(),
@@ -176,13 +216,13 @@ public enum HookEventParser {
 
         let command = commandFromPayload(json)
         let inputText = toolInputText(json)
-        let toolInput = toolActivityInput(json)
         let toolName = toolNameFromPayload(json)
+        let toolInput = toolActivityInput(json, toolName: toolName)
         let skill = stringValue(json, keys: ["skill", "skill_name", "skillName"]) ?? ""
 
         let rawProject = overrides.project
             ?? nonEmptyString(json, keys: ["cwd", "project", "projectPath", "workspace"])
-            ?? workspaceRoot(json)
+            ?? resolveWorkspaceRoot(json, toolInput: toolInput, command: command)
             ?? FileManager.default.currentDirectoryPath
         let project = projectRootForPath(rawProject)
 
@@ -223,7 +263,8 @@ public enum HookEventParser {
             activity = nonEmptyString(json, keys: ["prompt", "lastUserInput", "last_user_input", "message", "input"]) ?? toolName
         }
 
-        let action = classifyTool(toolName: toolName ?? "", command: command, skill: skill)
+        let action = classifyTool(toolName: toolName ?? "", command: command, skill: skill, toolInput: toolInput)
+        let isError = boolValue(json, keys: ["is_error", "isError"])
 
         return HookEvent(
             sessionId: sessionId,
@@ -235,6 +276,7 @@ public enum HookEventParser {
             toolInput: toolInput,
             activity: activity,
             action: action,
+            isError: isError,
             timestamp: timestamp
         )
     }
@@ -283,16 +325,130 @@ public enum HookEventParser {
         raw > 1_000_000_000_000 ? raw / 1_000 : raw
     }
 
-    private static func workspaceRoot(_ dict: [String: Any]) -> String? {
-        for key in ["workspace_roots", "workspacePaths", "workspace_paths"] {
-            guard let roots = dict[key] as? [Any] else { continue }
-            for item in roots {
-                if let s = item as? String, !s.isEmpty {
-                    return s
+    private static func boolValue(_ dict: [String: Any], keys: [String]) -> Bool {
+        for key in keys {
+            if let value = dict[key] as? Bool {
+                return value
+            }
+        }
+        if let response = dict["tool_response"] as? [String: Any] {
+            for key in keys {
+                if let value = response[key] as? Bool {
+                    return value
                 }
             }
         }
-        return nil
+        if let call = toolCallObject(dict),
+           let result = call["result"] as? [String: Any] {
+            for key in keys {
+                if let value = result[key] as? Bool {
+                    return value
+                }
+            }
+        }
+        return false
+    }
+
+    private static func decodeWorkspacePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("file://"),
+           let url = URL(string: trimmed),
+           url.isFileURL {
+            return url.path
+        }
+        return trimmed
+    }
+
+    private static func workspaceRoots(_ dict: [String: Any]) -> [String] {
+        var roots: [String] = []
+        for key in ["workspace_roots", "workspacePaths", "workspace_paths"] {
+            guard let items = dict[key] as? [Any] else { continue }
+            for item in items {
+                if let s = item as? String {
+                    let decoded = decodeWorkspacePath(s)
+                    if !decoded.isEmpty {
+                        roots.append(decoded)
+                    }
+                }
+            }
+        }
+        return roots
+    }
+
+    private static func extractCommandAbsolutePaths(_ command: String) -> [String] {
+        var paths: [String] = []
+        // Capture simple quoted absolute paths (including spaces) before whitespace splitting.
+        var idx = command.startIndex
+        while idx < command.endIndex {
+            let ch = command[idx]
+            if ch == "\"" || ch == "'" {
+                let next = command.index(after: idx)
+                if let close = command[next...].firstIndex(of: ch) {
+                    let inner = String(command[next..<close]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if inner.hasPrefix("/") && inner != "/" {
+                        paths.append(inner)
+                    }
+                    idx = command.index(after: close)
+                    continue
+                }
+            }
+            idx = command.index(after: idx)
+        }
+        let trimChars = CharacterSet(charactersIn: "'\"()[]{}<>,;=:")
+        for raw in command.split(whereSeparator: \.isWhitespace) {
+            let token = String(raw).trimmingCharacters(in: trimChars)
+            if token.hasPrefix("/") && token != "/" {
+                paths.append(token)
+            }
+        }
+        return paths
+    }
+
+    private static func resolveWorkspaceRoot(
+        _ dict: [String: Any],
+        toolInput: ToolActivityInput?,
+        command: String
+    ) -> String? {
+        let roots = workspaceRoots(dict)
+        guard !roots.isEmpty else { return nil }
+        if roots.count == 1 { return roots[0] }
+
+        // 1. Prefer the workspace root matching the target filePath or an absolute path in command (longest prefix wins).
+        var candidatePaths: [String] = []
+        if let fp = toolInput?.filePath?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            let decoded = decodeWorkspacePath(fp)
+            if decoded.hasPrefix("/") && decoded != "/" {
+                candidatePaths.append(decoded)
+            }
+        }
+        if !command.isEmpty {
+            candidatePaths.append(contentsOf: extractCommandAbsolutePaths(command))
+        }
+
+        if !candidatePaths.isEmpty {
+            let normalizedRoots = roots.map { (raw: $0, norm: ConfigStore.normalizePath($0)) }
+            var bestMatch: (raw: String, length: Int)?
+            for candidate in candidatePaths {
+                let normCandidate = ConfigStore.normalizePath(candidate)
+                for entry in normalizedRoots {
+                    let matches = normCandidate == entry.norm
+                        || normCandidate.hasPrefix(entry.norm == "/" ? "/" : entry.norm + "/")
+                    if matches && (bestMatch == nil || entry.norm.count > bestMatch!.length) {
+                        bestMatch = (entry.raw, entry.norm.count)
+                    }
+                }
+            }
+            if let bestMatch {
+                return bestMatch.raw
+            }
+        }
+
+        // 2. Otherwise prefer the first workspace root that belongs to a Trellis project.
+        if let trellisRoot = roots.first(where: { WorktreeResolver.resolveTrellisProject(for: $0) != nil }) {
+            return trellisRoot
+        }
+
+        return roots[0]
     }
 
     private static func toolCallObject(_ dict: [String: Any]) -> [String: Any]? {
@@ -319,17 +475,40 @@ public enum HookEventParser {
         return nil
     }
 
-    private static func toolActivityInput(_ dict: [String: Any]) -> ToolActivityInput? {
+    private static func toolActivityInput(_ dict: [String: Any], toolName: String?) -> ToolActivityInput? {
         guard let input = toolInputObject(dict) as? [String: Any] else { return nil }
+        let lowerTool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isSubagentOrSwarm = Self.isSubagentOrSwarmTool(lowerTool)
+        let subagentType = nonEmptyString(input, keys: ["subagent_type", "subagentType", "TypeName", "agent"])
+        let role = nonEmptyString(input, keys: ["Role", "role"])
+        let swarmAction = nonEmptyString(input, keys: ["action"])
+        let swarmName = nonEmptyString(input, keys: ["name"])
+        let brief = nonEmptyString(input, keys: ["brief"])
+
+        var description = nonEmptyString(input, keys: ["description", "toolSummary"])
+        if description == nil && isSubagentOrSwarm {
+            if lowerTool == "swarm", let swarmAction, let swarmName {
+                description = "swarm \(swarmAction): \(swarmName)"
+            } else if let role, let subagentType {
+                description = "\(role) (\(subagentType))"
+            } else if let role {
+                description = role
+            } else if let brief {
+                description = brief
+            } else if let subagentType {
+                description = subagentType
+            }
+        }
+
         let value = ToolActivityInput(
-            filePath: nonEmptyString(input, keys: ["file_path", "filePath", "path", "Path"]),
+            filePath: nonEmptyString(input, keys: ["file_path", "filePath", "path", "Path", "target", "to", "dest", "destination"]),
             command: nonEmptyString(input, keys: ["command", "cmd", "script", "CommandLine"]),
-            description: nonEmptyString(input, keys: ["description", "toolSummary"]),
+            description: description,
             pattern: nonEmptyString(input, keys: ["pattern"]),
             query: nonEmptyString(input, keys: ["query"]),
             url: nonEmptyString(input, keys: ["url"]),
-            prompt: nonEmptyString(input, keys: ["prompt"]),
-            subagentType: nonEmptyString(input, keys: ["subagent_type", "subagentType"])
+            prompt: nonEmptyString(input, keys: ["prompt", "Prompt", "brief"]),
+            subagentType: subagentType
         )
         return value.isEmpty ? nil : value
     }

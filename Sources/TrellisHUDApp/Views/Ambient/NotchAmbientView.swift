@@ -11,6 +11,7 @@ public struct NotchAmbientView: View {
     public let onTap: () -> Void
 
     @State private var pulsePhase: Bool = false
+    @State private var breathingTask: Task<Void, Never>?
 
     public init(
         store: HUDStore,
@@ -38,19 +39,33 @@ public struct NotchAmbientView: View {
         .onAppear {
             syncBreathingAnimation()
         }
+        .onDisappear {
+            stopBreathingAnimation()
+        }
         .onChange(of: isBreathing) { _, _ in
             syncBreathingAnimation()
         }
     }
 
+    private func stopBreathingAnimation() {
+        breathingTask?.cancel()
+        breathingTask = nil
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            pulsePhase = false
+        }
+    }
+
     private func syncBreathingAnimation() {
-        if isBreathing {
+        stopBreathingAnimation()
+        guard isBreathing else { return }
+        // Yield briefly after the non-animated reset so SwiftUI commits pulsePhase=false before repeatForever starts.
+        breathingTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled, isBreathing else { return }
             withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
                 pulsePhase = true
-            }
-        } else {
-            withAnimation(.linear(duration: 0.15)) {
-                pulsePhase = false
             }
         }
     }
@@ -117,12 +132,10 @@ public struct NotchAmbientView: View {
 
     private var statusDot: some View {
         ZStack {
-            if isBreathing {
-                Circle()
-                    .fill(statusColor.opacity(pulsePhase ? 0.42 : 0.12))
-                    .frame(width: 12, height: 12)
-                    .scaleEffect(pulsePhase ? 1.2 : 0.85)
-            }
+            Circle()
+                .fill(statusColor.opacity(isBreathing ? (pulsePhase ? 0.42 : 0.12) : 0))
+                .frame(width: 12, height: 12)
+                .scaleEffect(isBreathing ? (pulsePhase ? 1.2 : 0.85) : 0.85)
             Circle()
                 .fill(statusColor)
                 .frame(width: 6.5, height: 6.5)

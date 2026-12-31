@@ -112,9 +112,25 @@ struct LiveChannelTabView: View {
     private func sessionRow(_ session: AgentSessionState, highlightAttention: Bool, showStatusPill: Bool, l10n: L10n) -> some View {
         let statusColor = HUDVisuals.color(for: session.status)
         let projectName = URL(fileURLWithPath: session.projectPath).lastPathComponent
-        let detail = session.activity?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? session.activity!
-            : (session.toolInput?.filePath ?? session.toolInput?.command ?? session.toolName ?? session.eventName)
+        let trimmedDescription = session.toolInput?.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedActivity = session.activity?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSubagentOrSwarm = HookEventParser.isSubagentOrSwarmTool(session.toolName)
+        let detail: String
+        if isSubagentOrSwarm {
+            detail = (trimmedDescription?.isEmpty == false ? trimmedDescription : nil)
+                ?? (trimmedActivity?.isEmpty == false ? trimmedActivity : nil)
+                ?? session.toolInput?.filePath
+                ?? session.toolInput?.command
+                ?? session.toolName
+                ?? session.eventName
+        } else {
+            detail = (trimmedActivity?.isEmpty == false ? trimmedActivity : nil)
+                ?? (trimmedDescription?.isEmpty == false ? trimmedDescription : nil)
+                ?? session.toolInput?.filePath
+                ?? session.toolInput?.command
+                ?? session.toolName
+                ?? session.eventName
+        }
 
         return HStack(alignment: .center, spacing: 10) {
             Image(systemName: HUDVisuals.icon(for: session.status))

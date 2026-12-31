@@ -159,6 +159,7 @@ public struct HookEvent: Sendable, Codable, Equatable, Hashable {
     public var toolInput: ToolActivityInput?
     public var activity: String?
     public var action: TrellisAction?
+    public var isError: Bool
     /// Unix timestamp in seconds.
     public var timestamp: Int64
 
@@ -176,6 +177,7 @@ public struct HookEvent: Sendable, Codable, Equatable, Hashable {
         toolInput: ToolActivityInput? = nil,
         activity: String? = nil,
         action: TrellisAction? = nil,
+        isError: Bool = false,
         timestamp: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
         self.sessionId = sessionId
@@ -187,7 +189,27 @@ public struct HookEvent: Sendable, Codable, Equatable, Hashable {
         self.toolInput = toolInput
         self.activity = activity
         self.action = action
+        self.isError = isError
         self.timestamp = timestamp
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, agentKind, project, taskId, eventName, toolName, toolInput, activity, action, isError, timestamp
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        agentKind = try c.decodeIfPresent(String.self, forKey: .agentKind) ?? "unknown"
+        project = try c.decode(String.self, forKey: .project)
+        taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
+        eventName = try c.decode(String.self, forKey: .eventName)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        toolInput = try c.decodeIfPresent(ToolActivityInput.self, forKey: .toolInput)
+        activity = try c.decodeIfPresent(String.self, forKey: .activity)
+        action = try c.decodeIfPresent(TrellisAction.self, forKey: .action)
+        isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        timestamp = try c.decode(Int64.self, forKey: .timestamp)
     }
 }
 

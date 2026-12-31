@@ -39,7 +39,7 @@ Trellis HUD 与既有 **Trellis Card** 生态保持配置与线协议完全兼�
   - **Pi**（`~/.pi/agent/extensions/trellis-card.ts`）
   - **OpenCode**（`~/.config/opencode/plugins/trellis-card.js`）
   - **DeepSeek Harness / DSH**（`dsh-trellis-bridge`）
-  - **Antigravity**（`~/.agents/hooks.json`）
+  - **Antigravity**（`~/.gemini/config/hooks.json`）
 
 ---
 

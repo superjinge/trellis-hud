@@ -47,11 +47,12 @@ public struct SessionRegistry: Sendable {
     public mutating func apply(_ event: HookEvent) -> Bool {
         let lowerEvent = event.eventName.lowercased()
         let isTerminal = Self.isTerminalEvent(lowerEvent)
-        let derivedStatus = Self.deriveStatus(lowerEvent: lowerEvent, isTerminal: isTerminal)
+        let derivedStatus = Self.deriveStatus(lowerEvent: lowerEvent, isTerminal: isTerminal, isError: event.isError)
         let eventDate = Date(timeIntervalSince1970: TimeInterval(event.timestamp))
         let normalizedProject = event.project.isEmpty ? "" : ConfigStore.normalizePath(event.project)
 
-        var session = sessions[event.sessionId] ?? AgentSessionState(
+        let existing = sessions[event.sessionId]
+        var session = existing ?? AgentSessionState(
             sessionId: event.sessionId,
             agent: event.agent,
             projectPath: normalizedProject,
@@ -62,8 +63,14 @@ public struct SessionRegistry: Sendable {
             updatedAt: eventDate
         )
 
-        if eventDate < session.updatedAt {
-            return false
+        if let existing {
+            if eventDate < existing.updatedAt {
+                return false
+            }
+            // Reject same-second non-terminal events so late PreToolUse/PostToolUse cannot overwrite Stop/SessionEnd.
+            if eventDate == existing.updatedAt && Self.isTerminalEvent(existing.eventName.lowercased()) && !isTerminal {
+                return false
+            }
         }
 
         if session.agent == .unknown && event.agent != .unknown {
@@ -193,7 +200,7 @@ public struct SessionRegistry: Sendable {
         return terminalSuffixes.contains { lower.hasSuffix($0) }
     }
 
-    private static func deriveStatus(lowerEvent: String, isTerminal: Bool) -> RuntimeStatus {
+    private static func deriveStatus(lowerEvent: String, isTerminal: Bool, isError: Bool) -> RuntimeStatus {
         if lowerEvent.contains("permission") {
             return .waitingPermission
         }
@@ -201,7 +208,7 @@ public struct SessionRegistry: Sendable {
             return .waitingQuestion
         }
         if isTerminal {
-            return .done
+            return isError ? .failed : .done
         }
         if lowerEvent == "sessionstart" || lowerEvent == "session_start" {
             return .idle
@@ -236,12 +243,16 @@ public struct SessionRegistry: Sendable {
         }
 
         let outcome: ActivityOutcome
-        switch status {
-        case .waitingPermission, .waitingQuestion: outcome = .waiting
-        case .failed: outcome = .failed
-        case .done: outcome = .succeeded
-        case .working: outcome = .running
-        case .stale, .idle: outcome = .info
+        if event.isError {
+            outcome = .failed
+        } else {
+            switch status {
+            case .waitingPermission, .waitingQuestion: outcome = .waiting
+            case .failed: outcome = .failed
+            case .done: outcome = .succeeded
+            case .working: outcome = .running
+            case .stale, .idle: outcome = .info
+            }
         }
 
         return ActivityEntry(

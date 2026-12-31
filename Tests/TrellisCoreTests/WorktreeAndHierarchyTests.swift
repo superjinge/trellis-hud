@@ -457,8 +457,11 @@ extension TrellisCoreTestRunner {
         {"type":"user","cwd":"/tmp/unrelated-repo","timestamp":"2026-12-27T10:05:00Z","message":{"role":"user","content":"Unrelated session"}}
         """.write(to: otherClaudeDir.appendingPathComponent("other.jsonl"), atomically: true, encoding: .utf8)
 
-        // 3. Pi session in fakeHome/.pi/agent/sessions/
-        let piDir = fakeHome.appendingPathComponent(".pi/agent/sessions/wt-test", isDirectory: true)
+        // 3. Pi session in fakeHome/.pi/agent/sessions/--<encoded-cwd>--/
+        var encodedWt = normWt
+        if encodedWt.hasPrefix("/") { encodedWt.removeFirst() }
+        encodedWt = "--" + encodedWt.replacingOccurrences(of: "/", with: "-") + "--"
+        let piDir = fakeHome.appendingPathComponent(".pi/agent/sessions/\(encodedWt)", isDirectory: true)
         try fm.createDirectory(at: piDir, withIntermediateDirectories: true)
         try """
         {"type":"session","id":"pi-wt-1","cwd":"\(normWt)","timestamp":"2026-12-27T10:01:00Z"}
@@ -869,8 +872,73 @@ extension TrellisCoreTestRunner {
             assert.equal(fs.realpathSync(mod.findTrellisRoot(wtDualSub)), realMain, `${label}: wtDualSub`);
             assert.equal(fs.realpathSync(mod.findTrellisRoot(wtSymlink)), realMain, `${label}: wtSymlink`);
             assert.equal(mod.resolveMainWorktreeRoot(wtEmptyCommon), null, `${label}: empty commondir must return null`);
-            assert.equal(mod.findTrellisRoot(wtEmptyCommon), wtEmptyCommon, `${label}: empty commondir must not fall back`);
-            assert.equal(mod.findTrellisRoot(unrelated), unrelated, `${label}: unrelated`);
+            if (label === "pi_bridge.ts") {
+              assert.equal(mod.findTrellisRoot(wtEmptyCommon), "", `${label}: empty commondir must return empty string`);
+              assert.equal(mod.findTrellisRoot(unrelated), "", `${label}: unrelated must return empty string`);
+            } else {
+              assert.equal(mod.findTrellisRoot(wtEmptyCommon), wtEmptyCommon, `${label}: empty commondir must not fall back`);
+              assert.equal(mod.findTrellisRoot(unrelated), unrelated, `${label}: unrelated`);
+            }
+          }
+
+          if (testPi) {
+            const captureLog = path.join(tmpDir, "pi-bridge-events.jsonl");
+            const fakeBin = path.join(tmpDir, "fake-card-bin.mjs");
+            fs.writeFileSync(
+              fakeBin,
+              `#!/usr/bin/env node\nimport fs from "node:fs";\nconst chunks = [];\nfor await (const c of process.stdin) chunks.push(c);\nfs.appendFileSync(${JSON.stringify(captureLog)}, Buffer.concat(chunks).toString("utf8"));\n`,
+            );
+            fs.chmodSync(fakeBin, 0o755);
+            const prevBin = process.env.TRELLIS_CARD_BIN;
+            const prevChild = process.env.TRELLIS_SUBAGENT_CHILD;
+            process.env.TRELLIS_CARD_BIN = fakeBin;
+
+            const piMod = await import(pathToFileURL(path.join(tmpDir, "pi_bridge.ts")).href);
+            // 1. Subagent child registers zero listeners
+            process.env.TRELLIS_SUBAGENT_CHILD = "1";
+            const childHandlers = {};
+            piMod.default({ on: (ev, fn) => { childHandlers[ev] = fn; } });
+            assert.deepEqual(Object.keys(childHandlers), [], "pi_bridge must ignore TRELLIS_SUBAGENT_CHILD=1");
+            delete process.env.TRELLIS_SUBAGENT_CHILD;
+
+            // 2. Main session emits Stop on agent_end, SessionEnd on session_shutdown,
+            //    normalizes trellis_subagent, skips unrelated cwd, and keeps stable fallback session_id
+            const handlers = {};
+            piMod.default({ on: (ev, fn) => { handlers[ev] = fn; } });
+            const ctxMain = { sessionManager: { getCwd: () => mainRepo } };
+            const ctxUnrelated = { sessionManager: { getCwd: () => unrelated } };
+            handlers.tool_call({ toolName: "trellis_subagent", input: { agent: "implement", prompt: "Do X" } }, ctxUnrelated);
+            handlers.tool_call({ toolName: "trellis_subagent", input: { agent: "implement", prompt: "Do X" } }, ctxMain);
+            handlers.tool_call({ toolName: "copy", input: { path: "src.txt", to: "dst.txt" } }, ctxMain);
+            handlers.agent_end({}, ctxMain);
+            handlers.session_shutdown({}, ctxMain);
+
+            // Wait briefly for spawned fake binary writes to flush
+            const deadline = Date.now() + 3000;
+            let lines = [];
+            while (Date.now() < deadline) {
+              if (fs.existsSync(captureLog)) {
+                lines = fs.readFileSync(captureLog, "utf8").trim().split(/\\r?\\n/).filter(Boolean);
+                if (lines.length >= 4) break;
+              }
+              await new Promise((r) => setTimeout(r, 40));
+            }
+            if (prevBin === undefined) delete process.env.TRELLIS_CARD_BIN; else process.env.TRELLIS_CARD_BIN = prevBin;
+            if (prevChild === undefined) delete process.env.TRELLIS_SUBAGENT_CHILD; else process.env.TRELLIS_SUBAGENT_CHILD = prevChild;
+
+            const events = lines.map((l) => JSON.parse(l));
+            assert.equal(events.length, 4, `expected 4 pi_bridge events (unrelated skipped), got ${events.length}`);
+            assert.deepEqual(
+              events.map((e) => e.hook_event_name),
+              ["PreToolUse", "PreToolUse", "Stop", "SessionEnd"],
+              "pi_bridge FIFO queue must preserve exact event order",
+            );
+            const [pre, copyEvt, stop, end] = events;
+            assert.equal(pre.tool_input.subagentType, "implement");
+            assert.equal(pre.tool_input.description, "trellis_subagent: implement");
+            assert.equal(copyEvt.tool_input.filePath, "dst.txt", "copy must prefer destination 'to' over source 'path'");
+            assert.equal(pre.session_id, stop.session_id, "fallback session_id must stay stable");
+            assert.equal(stop.session_id, end.session_id, "fallback session_id must stay stable");
           }
         } finally {
           fs.rmSync(tmpDir, { recursive: true, force: true });

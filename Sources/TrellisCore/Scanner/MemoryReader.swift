@@ -10,7 +10,8 @@ public enum MemoryReader: Sendable {
 
     private struct CachedSessionHeader: Sendable {
         let mtime: Date
-        let item: MemorySessionItem
+        let fileSize: UInt64
+        let item: MemorySessionItem?
     }
 
     private struct AntigravityParsedHeader: Sendable {
@@ -95,26 +96,33 @@ public enum MemoryReader: Sendable {
     // MARK: - Cross-Platform Session Memory
 
     /// Scans recent local AI session files across Antigravity, Claude Code, Codex, and Pi.
-    /// Uses prefetched `contentModificationDateKey` attributes and a bounded `(path, mtime)` header cache.
+    /// Uses prefetched `contentModificationDateKey` attributes and a bounded `(path, mtime, fileSize)` header cache.
     public static func scanLocalSessions(
         projectPath: String? = nil,
         limit: Int = 40,
-        homeDirectory: String? = nil
+        homeDirectory: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [MemorySessionItem] {
         let home = homeDirectory ?? NSHomeDirectory()
         let family: [String]
+        let lexicalProject: String?
         if let projectPath, !projectPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let normalizedTarget = ConfigStore.normalizePath(projectPath)
+            let expanded = expandHome(projectPath.trimmingCharacters(in: .whitespacesAndNewlines), home: home)
+            var lex = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            if lex.count > 1 && lex.hasSuffix("/") { lex.removeLast() }
+            lexicalProject = lex
+            let normalizedTarget = ConfigStore.normalizePath(expanded)
             family = WorktreeResolver.worktreeFamily(for: normalizedTarget)
         } else {
+            lexicalProject = nil
             family = []
         }
 
         var items: [MemorySessionItem] = []
-        items.append(contentsOf: scanAntigravitySessions(home: home, family: family, limit: limit))
+        items.append(contentsOf: scanAntigravitySessions(home: home, family: family, limit: limit, environment: environment))
         items.append(contentsOf: scanClaudeSessions(home: home, family: family, limit: limit))
         items.append(contentsOf: scanCodexSessions(home: home, family: family, limit: limit))
-        items.append(contentsOf: scanPiSessions(home: home, family: family, limit: limit))
+        items.append(contentsOf: scanPiSessions(home: home, family: family, lexicalProject: lexicalProject, limit: limit, environment: environment))
 
         let sorted = items.sorted { lhs, rhs in
             let lDate = lhs.updatedAt ?? lhs.createdAt ?? .distantPast
@@ -131,14 +139,15 @@ public enum MemoryReader: Sendable {
         projectPath: String? = nil,
         limit: Int = 30,
         homeDirectory: String? = nil,
-        preferCLI: Bool = false
+        preferCLI: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [MemorySessionItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             if preferCLI, let cli = queryTrellisMemCLI(query: nil, projectPath: projectPath, limit: limit) {
                 return cli
             }
-            return scanLocalSessions(projectPath: projectPath, limit: limit, homeDirectory: homeDirectory)
+            return scanLocalSessions(projectPath: projectPath, limit: limit, homeDirectory: homeDirectory, environment: environment)
         }
 
         if preferCLI, let cli = queryTrellisMemCLI(query: trimmed, projectPath: projectPath, limit: limit) {
@@ -155,7 +164,8 @@ public enum MemoryReader: Sendable {
         let candidates = scanLocalSessions(
             projectPath: projectPath,
             limit: max(limit * 4, 120),
-            homeDirectory: homeDirectory
+            homeDirectory: homeDirectory,
+            environment: environment
         )
 
         var matches: [MemorySessionItem] = []
@@ -258,19 +268,29 @@ public enum MemoryReader: Sendable {
 
     // MARK: - Header Cache
 
-    private static func cachedHeader(path: String, mtime: Date) -> MemorySessionItem? {
+    internal static func expandHome(_ rawPath: String, home: String) -> String {
+        if rawPath == "~" { return home }
+        if rawPath.hasPrefix("~/") {
+            return (home as NSString).appendingPathComponent(String(rawPath.dropFirst(2)))
+        }
+        return rawPath
+    }
+
+    private static func cachedHeader(path: String, mtime: Date, fileSize: UInt64) -> MemorySessionItem?? {
         headerCache.withLock { cache in
-            guard let entry = cache[path], entry.mtime == mtime else { return nil }
-            return entry.item
+            guard let entry = cache[path], entry.mtime == mtime, entry.fileSize == fileSize else {
+                return .none
+            }
+            return .some(entry.item)
         }
     }
 
-    private static func storeHeader(path: String, mtime: Date, item: MemorySessionItem) {
+    private static func storeHeader(path: String, mtime: Date, fileSize: UInt64, item: MemorySessionItem?) {
         headerCache.withLock { cache in
             if cache.count >= maxHeaderCacheEntries {
                 cache.removeAll(keepingCapacity: true)
             }
-            cache[path] = CachedSessionHeader(mtime: mtime, item: item)
+            cache[path] = CachedSessionHeader(mtime: mtime, fileSize: fileSize, item: item)
         }
     }
 
@@ -295,12 +315,14 @@ public enum MemoryReader: Sendable {
     private static func scanAntigravitySessions(
         home: String,
         family: [String],
-        limit: Int
+        limit: Int,
+        environment: [String: String]
     ) -> [MemorySessionItem] {
         let fm = FileManager.default
         var roots: [String] = []
-        if let envRoot = ProcessInfo.processInfo.environment["ANTIGRAVITY_BRAIN_DIR"], !envRoot.isEmpty {
-            roots.append((envRoot as NSString).expandingTildeInPath)
+        if let envRoot = environment["ANTIGRAVITY_BRAIN_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envRoot.isEmpty {
+            roots.append(expandHome(envRoot, home: home))
         }
         roots.append((home as NSString).appendingPathComponent(".gemini/antigravity/brain"))
         roots.append((home as NSString).appendingPathComponent(".gemini/antigravity-cli/brain"))
@@ -452,20 +474,21 @@ public enum MemoryReader: Sendable {
             projectDirs = dirs.map { ($0, nil) }
         }
 
-        var files: [(id: String, path: String, mtime: Date, memberCwd: String?)] = []
+        var files: [(id: String, path: String, mtime: Date, fileSize: UInt64, memberCwd: String?)] = []
         for dir in projectDirs {
             if files.count >= maxEnumeratedFilesPerPlatform { break }
             guard let entries = try? fm.contentsOfDirectory(
                 at: dir.url,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for fileURL in entries where fileURL.pathExtension == "jsonl" {
                 if files.count >= maxEnumeratedFilesPerPlatform { break }
-                let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+                let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
                 guard values?.isRegularFile == true else { continue }
                 let mtime = values?.contentModificationDate ?? .distantPast
-                files.append((fileURL.deletingPathExtension().lastPathComponent, fileURL.path, mtime, dir.memberCwd))
+                let size = UInt64(max(0, values?.fileSize ?? 0))
+                files.append((fileURL.deletingPathExtension().lastPathComponent, fileURL.path, mtime, size, dir.memberCwd))
             }
         }
 
@@ -474,7 +497,8 @@ public enum MemoryReader: Sendable {
 
         for entry in files.prefix(max(limit * 2, 40)) {
             let item: MemorySessionItem
-            if let hit = cachedHeader(path: entry.path, mtime: entry.mtime) {
+            if let cached = cachedHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize) {
+                guard let hit = cached else { continue }
                 item = hit
             } else {
                 guard let head = readPrefixText(path: entry.path, maxBytes: 32 * 1024) else { continue }
@@ -517,7 +541,7 @@ public enum MemoryReader: Sendable {
                     filePath: entry.path,
                     excerpts: excerpts
                 )
-                storeHeader(path: entry.path, mtime: entry.mtime, item: item)
+                storeHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize, item: item)
             }
 
             if !family.isEmpty {
@@ -542,18 +566,19 @@ public enum MemoryReader: Sendable {
         let sessionsRoot = URL(fileURLWithPath: (home as NSString).appendingPathComponent(".codex/sessions"), isDirectory: true)
         guard let enumerator = fm.enumerator(
             at: sessionsRoot,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
         ) else { return [] }
 
-        var files: [(path: String, mtime: Date)] = []
+        var files: [(path: String, mtime: Date, fileSize: UInt64)] = []
         for case let fileURL as URL in enumerator {
             guard fileURL.pathExtension == "jsonl", fileURL.lastPathComponent.hasPrefix("rollout-") else {
                 continue
             }
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
             guard values?.isRegularFile == true else { continue }
-            files.append((fileURL.path, values?.contentModificationDate ?? .distantPast))
+            let size = UInt64(max(0, values?.fileSize ?? 0))
+            files.append((fileURL.path, values?.contentModificationDate ?? .distantPast, size))
             if files.count >= maxEnumeratedFilesPerPlatform { break }
         }
 
@@ -562,7 +587,8 @@ public enum MemoryReader: Sendable {
 
         for entry in files.prefix(max(limit * 2, 40)) {
             let item: MemorySessionItem
-            if let hit = cachedHeader(path: entry.path, mtime: entry.mtime) {
+            if let cached = cachedHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize) {
+                guard let hit = cached else { continue }
                 item = hit
             } else {
                 guard let head = readPrefixText(path: entry.path, maxBytes: 32 * 1024) else { continue }
@@ -612,7 +638,7 @@ public enum MemoryReader: Sendable {
                     filePath: entry.path,
                     excerpts: excerpts
                 )
-                storeHeader(path: entry.path, mtime: entry.mtime, item: item)
+                storeHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize, item: item)
             }
 
             if !family.isEmpty {
@@ -625,25 +651,133 @@ public enum MemoryReader: Sendable {
         return items
     }
 
+    private static func piAgentDir(home: String, environment: [String: String]) -> String {
+        if let env = environment["PI_CODING_AGENT_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty {
+            return expandHome(env, home: home)
+        }
+        return (home as NSString).appendingPathComponent(".pi/agent")
+    }
+
+    private static func readPiSettingsSessionDir(settingsPath: String, home: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: settingsPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = obj["sessionDir"] as? String
+        else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let expanded = expandHome(trimmed, home: home)
+        if expanded.hasPrefix("/") {
+            return ConfigStore.normalizePath(expanded)
+        }
+        let baseDir = URL(fileURLWithPath: settingsPath).deletingLastPathComponent().path
+        return ConfigStore.normalizePath(
+            URL(fileURLWithPath: baseDir).appendingPathComponent(expanded).path
+        )
+    }
+
+    private static func piEncodedProjectDirName(for cwd: String) -> String {
+        var stripped = cwd
+        if stripped.count > 1 && stripped.hasSuffix("/") {
+            stripped.removeLast()
+        }
+        if stripped.hasPrefix("/") || stripped.hasPrefix("\\") {
+            stripped.removeFirst()
+        }
+        let encoded = stripped
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        return "--\(encoded)--"
+    }
+
+    private static func piSessionRoots(
+        home: String,
+        family: [String],
+        environment: [String: String]
+    ) -> (defaultRoot: String, allRoots: [String]) {
+        let agentDir = piAgentDir(home: home, environment: environment)
+        let defaultRoot = ConfigStore.normalizePath((agentDir as NSString).appendingPathComponent("sessions"))
+        var candidates: [String] = [defaultRoot]
+        if let envSessions = environment["PI_CODING_AGENT_SESSION_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envSessions.isEmpty {
+            candidates.append(ConfigStore.normalizePath(expandHome(envSessions, home: home)))
+        }
+        let globalSettings = (agentDir as NSString).appendingPathComponent("settings.json")
+        if let customGlobal = readPiSettingsSessionDir(settingsPath: globalSettings, home: home) {
+            candidates.append(customGlobal)
+        }
+        for member in family {
+            let projSettings = (member as NSString).appendingPathComponent(".pi/settings.json")
+            if let customProject = readPiSettingsSessionDir(settingsPath: projSettings, home: home) {
+                candidates.append(customProject)
+            }
+        }
+        var seen = Set<String>()
+        var unique: [String] = []
+        for root in candidates where seen.insert(root).inserted {
+            unique.append(root)
+        }
+        return (defaultRoot, unique)
+    }
+
     private static func scanPiSessions(
         home: String,
         family: [String],
-        limit: Int
+        lexicalProject: String?,
+        limit: Int,
+        environment: [String: String]
     ) -> [MemorySessionItem] {
         let fm = FileManager.default
-        let sessionsRoot = URL(fileURLWithPath: (home as NSString).appendingPathComponent(".pi/agent/sessions"), isDirectory: true)
-        guard let enumerator = fm.enumerator(
-            at: sessionsRoot,
-            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
+        let (defaultRoot, roots) = piSessionRoots(home: home, family: family, environment: environment)
 
-        var files: [(path: String, mtime: Date)] = []
-        for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
-            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
-            guard values?.isRegularFile == true else { continue }
-            files.append((fileURL.path, values?.contentModificationDate ?? .distantPast))
-            if files.count >= maxEnumeratedFilesPerPlatform { break }
+        // When scanning globally (family.isEmpty), avoid truncating at 2000 files in arbitrary walk order before mtime sort.
+        let maxFiles = family.isEmpty ? 20_000 : maxEnumeratedFilesPerPlatform
+        var files: [(path: String, mtime: Date, fileSize: UInt64)] = []
+        var seenPaths = Set<String>()
+
+        func collectJsonl(under dirPath: String) {
+            let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
+            guard let enumerator = fm.enumerator(
+                at: dirURL,
+                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+                let normalized = ConfigStore.normalizePath(fileURL.path)
+                guard seenPaths.insert(normalized).inserted else { continue }
+                let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey])
+                guard values?.isRegularFile == true else { continue }
+                let size = UInt64(max(0, values?.fileSize ?? 0))
+                files.append((fileURL.path, values?.contentModificationDate ?? .distantPast, size))
+                if files.count >= maxFiles { return }
+            }
+        }
+
+        // Check both lexical (non-dereferenced) projectPath and resolved family members for symlinked repo dirs.
+        var lookupMembers: [String] = []
+        var seenEncoded = Set<String>()
+        for member in ([lexicalProject].compactMap { $0 }) + family {
+            let encoded = piEncodedProjectDirName(for: member)
+            if seenEncoded.insert(encoded).inserted {
+                lookupMembers.append(encoded)
+            }
+        }
+
+        for root in roots {
+            if files.count >= maxFiles { break }
+            if !family.isEmpty && root == defaultRoot {
+                // Directly target --<encoded-cwd>-- subdirs so >60 unrelated sessions never hide this project.
+                for encodedName in lookupMembers {
+                    if files.count >= maxFiles { break }
+                    let encodedDir = (defaultRoot as NSString).appendingPathComponent(encodedName)
+                    collectJsonl(under: encodedDir)
+                }
+            } else {
+                collectJsonl(under: root)
+            }
         }
 
         files.sort { $0.mtime > $1.mtime }
@@ -651,7 +785,8 @@ public enum MemoryReader: Sendable {
 
         for entry in files.prefix(max(limit * 3, 60)) {
             let item: MemorySessionItem
-            if let hit = cachedHeader(path: entry.path, mtime: entry.mtime) {
+            if let cached = cachedHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize) {
+                guard let hit = cached else { continue }
                 item = hit
             } else {
                 guard let head = readPrefixText(path: entry.path, maxBytes: 128 * 1024) else { continue }
@@ -660,7 +795,10 @@ public enum MemoryReader: Sendable {
                       let firstData = firstLine.data(using: .utf8),
                       let header = try? JSONSerialization.jsonObject(with: firstData) as? [String: Any],
                       (header["type"] as? String) == "session"
-                else { continue }
+                else {
+                    storeHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize, item: nil)
+                    continue
+                }
 
                 let id = (header["id"] as? String) ?? ((entry.path as NSString).lastPathComponent as NSString).deletingPathExtension
                 let cwd = header["cwd"] as? String
@@ -677,8 +815,11 @@ public enum MemoryReader: Sendable {
                     else { continue }
 
                     if entryType == "session_info",
-                       let name = obj["name"] as? String, !name.isEmpty {
-                        explicitTitle = name
+                       let name = obj["name"] as? String {
+                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            explicitTitle = trimmed
+                        }
                     } else if entryType == "message",
                               let msg = obj["message"] as? [String: Any],
                               let role = msg["role"] as? String,
@@ -694,6 +835,12 @@ public enum MemoryReader: Sendable {
                     }
                 }
 
+                // Skip zero-dialogue empty Pi sessions even when explicitTitle is set (matches pi.ts).
+                if excerpts.isEmpty {
+                    storeHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize, item: nil)
+                    continue
+                }
+
                 item = MemorySessionItem(
                     id: id,
                     platform: .pi,
@@ -704,7 +851,7 @@ public enum MemoryReader: Sendable {
                     filePath: entry.path,
                     excerpts: excerpts
                 )
-                storeHeader(path: entry.path, mtime: entry.mtime, item: item)
+                storeHeader(path: entry.path, mtime: entry.mtime, fileSize: entry.fileSize, item: item)
             }
 
             if !family.isEmpty {
