@@ -537,6 +537,218 @@ extension TrellisCoreTestRunner {
             }
         }
     }
+
+    public static func testGoldenChannelWorkerContract() throws {
+        let obj = try loadGoldenJSON("channel-worker-v1.json")
+
+        func encodeJSONL(_ events: [[String: Any]]) throws -> String {
+            try events.map { ev in
+                let data = try JSONSerialization.data(withJSONObject: ev, options: [.sortedKeys])
+                return String(decoding: data, as: UTF8.self)
+            }.joined(separator: "\n") + "\n"
+        }
+
+        // 1. Worker lifecycle cases (terminal absorption, respawn reset, interrupt outcome fidelity)
+        let workerCases = obj["workerLifecycleCases"] as? [[String: Any]] ?? []
+        try assertGolden(workerCases.count >= 11, "Expected >=11 workerLifecycleCases")
+        for c in workerCases {
+            let id = c["id"] as? String ?? "?"
+            let events = c["events"] as? [[String: Any]] ?? []
+            let expectedWorkerId = c["expectedWorkerId"] as? String ?? ""
+            let exp = c["expected"] as? [String: Any] ?? [:]
+
+            let info = ChannelReader.parseChannelEvents(
+                jsonlContent: try encodeJSONL(events),
+                name: "golden-ch",
+                scope: .project,
+                projectKey: "-tmp-golden",
+                dirPath: "/tmp/golden-ch"
+            )
+            guard let w = info.workers.first(where: { $0.workerId == expectedWorkerId }) else {
+                throw Failure(message: "\(id): missing worker \(expectedWorkerId)")
+            }
+
+            try assertGolden(w.lifecycle.rawValue == (exp["lifecycle"] as? String), "\(id): lifecycle expected \(exp["lifecycle"] ?? "nil"), got \(w.lifecycle.rawValue)")
+            try assertGolden(w.isTerminal == (exp["terminal"] as? Bool ?? false), "\(id): terminal mismatch")
+            try assertGolden(w.activity.rawValue == (exp["activity"] as? String), "\(id): activity expected \(exp["activity"] ?? "nil"), got \(w.activity.rawValue)")
+
+            let expActiveTurn = (exp["activeTurnId"] is NSNull) ? nil : (exp["activeTurnId"] as? String)
+            try assertGolden(w.activeTurnId == expActiveTurn, "\(id): activeTurnId expected \(expActiveTurn ?? "nil"), got \(w.activeTurnId ?? "nil")")
+
+            if let expIdleStr = exp["idleSince"] as? String {
+                let expIdleDate = ISO8601FastParser.parse(expIdleStr)
+                try assertGolden(w.idleSince == expIdleDate, "\(id): idleSince expected \(expIdleStr), got \(String(describing: w.idleSince))")
+            } else {
+                try assertGolden(w.idleSince == nil, "\(id): expected nil idleSince, got \(String(describing: w.idleSince))")
+            }
+
+            try assertGolden(w.pendingMessageCount == (exp["pendingMessageCount"] as? Int ?? -1), "\(id): pendingMessageCount expected \(exp["pendingMessageCount"] ?? -1), got \(w.pendingMessageCount)")
+
+            let expReason = (exp["reason"] is NSNull) ? nil : (exp["reason"] as? String)
+            try assertGolden(w.reason == expReason, "\(id): reason mismatch")
+
+            let expSignal = (exp["signal"] is NSNull) ? nil : (exp["signal"] as? String)
+            try assertGolden(w.signal == expSignal, "\(id): signal mismatch")
+
+            let expError = (exp["error"] is NSNull) ? nil : (exp["error"] as? String)
+            try assertGolden(w.lastError == expError, "\(id): error expected \(expError ?? "nil"), got \(w.lastError ?? "nil")")
+
+            let expExitCode = (exp["exitCode"] is NSNull) ? nil : (exp["exitCode"] as? Int)
+            try assertGolden(w.exitCode == expExitCode, "\(id): exitCode mismatch")
+
+            try assertGolden(w.lastSeq == (exp["lastSeq"] as? Int ?? -1), "\(id): lastSeq expected \(exp["lastSeq"] ?? -1), got \(w.lastSeq)")
+        }
+
+        // 2. Thread rename chain cases
+        for tc in obj["threadRenameCases"] as? [[String: Any]] ?? [] {
+            let id = tc["id"] as? String ?? "?"
+            let events = tc["events"] as? [[String: Any]] ?? []
+            let info = ChannelReader.parseChannelEvents(
+                jsonlContent: try encodeJSONL(events),
+                name: "golden-forum",
+                scope: .project,
+                projectKey: "-tmp-golden",
+                dirPath: "/tmp/golden-forum"
+            )
+            try assertGolden(info.threads.count == 1, "\(id): expected 1 thread, got \(info.threads.count)")
+            let thread = info.threads[0]
+            try assertGolden(thread.thread == (tc["expectedThread"] as? String), "\(id): thread key mismatch")
+            try assertGolden(thread.title == (tc["expectedTitle"] as? String), "\(id): thread title mismatch")
+            try assertGolden(thread.aliases.sorted() == (tc["expectedAliases"] as? [String] ?? []).sorted(), "\(id): aliases mismatch \(thread.aliases)")
+            try assertGolden(thread.comments == (tc["expectedComments"] as? Int ?? -1), "\(id): comments mismatch \(thread.comments)")
+        }
+
+        // 3. Real >2 MiB log preservation & symlink-normalized projectKey(for:)
+        if let big = obj["oversizedLogPreservationCase"] as? [String: Any] {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-golden-bigch-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: tmp) }
+            let realRepo = tmp.appendingPathComponent("real-repo", isDirectory: true)
+            let symRepo = tmp.appendingPathComponent("sym-repo", isDirectory: true)
+            try fm.createDirectory(at: realRepo, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: symRepo.path, withDestinationPath: realRepo.path)
+
+            let expectedBucket = ChannelReader.projectKey(for: realRepo.path)
+            try assertGolden(
+                ChannelReader.projectKey(for: symRepo.path) == expectedBucket,
+                "Symlink projectKey must match realpath projectKey"
+            )
+
+            let channelRoot = tmp.appendingPathComponent("channels", isDirectory: true)
+            let channelDir = channelRoot
+                .appendingPathComponent(expectedBucket, isDirectory: true)
+                .appendingPathComponent("big-ch", isDirectory: true)
+            try fm.createDirectory(at: channelDir, withIntermediateDirectories: true)
+
+            var lines: [String] = []
+            for ev in big["prefixEvents"] as? [[String: Any]] ?? [] {
+                let d = try JSONSerialization.data(withJSONObject: ev, options: [.sortedKeys])
+                lines.append(String(decoding: d, as: UTF8.self))
+            }
+            let fillerCount = big["fillerCount"] as? Int ?? 600
+            let fillerBytes = big["fillerPayloadBytes"] as? Int ?? 4000
+            let fillerText = String(repeating: "x", count: fillerBytes)
+            for i in 0..<fillerCount {
+                let filler: [String: Any] = [
+                    "seq": 6 + i,
+                    "ts": "2026-12-31T10:05:00.000Z",
+                    "kind": "progress",
+                    "by": "long-lived",
+                    "detail": ["text": fillerText],
+                ]
+                let d = try JSONSerialization.data(withJSONObject: filler)
+                lines.append(String(decoding: d, as: UTF8.self))
+            }
+            for ev in big["tailEvents"] as? [[String: Any]] ?? [] {
+                let d = try JSONSerialization.data(withJSONObject: ev, options: [.sortedKeys])
+                lines.append(String(decoding: d, as: UTF8.self))
+            }
+
+            let eventsFile = channelDir.appendingPathComponent("events.jsonl")
+            let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
+            try assertGolden(payload.count > 2 * 1024 * 1024, "Expected oversized fixture > 2 MiB, got \(payload.count)")
+            try payload.write(to: eventsFile)
+
+            let scanned = ChannelReader.scanChannels(
+                projectPath: symRepo.path,
+                channelRoot: channelRoot.path,
+                includeEphemeral: true
+            )
+            guard let info = scanned.first(where: { $0.name == "big-ch" }) else {
+                throw Failure(message: "oversizedLogPreservationCase: big-ch missing via symlink scan")
+            }
+            let exp = big["expected"] as? [String: Any] ?? [:]
+            try assertGolden(info.type.rawValue == (exp["type"] as? String), "big-ch type mismatch: \(info.type.rawValue)")
+            try assertGolden(info.title == (exp["title"] as? String), "big-ch title mismatch: \(info.title ?? "nil")")
+
+            let expWorker = exp["worker"] as? [String: Any] ?? [:]
+            guard let w = info.workers.first(where: { $0.workerId == (expWorker["workerId"] as? String) }) else {
+                throw Failure(message: "big-ch missing preserved worker long-lived")
+            }
+            try assertGolden(w.lifecycle.rawValue == (expWorker["lifecycle"] as? String), "big-ch worker lifecycle mismatch")
+            try assertGolden(w.isTerminal == (expWorker["terminal"] as? Bool ?? false), "big-ch worker terminal mismatch")
+            try assertGolden(w.inboxPolicy.rawValue == (expWorker["inboxPolicy"] as? String), "big-ch worker inboxPolicy mismatch")
+            try assertGolden(w.pendingMessageCount == (expWorker["pendingMessageCount"] as? Int ?? -1), "big-ch worker pendingMessageCount mismatch: \(w.pendingMessageCount)")
+
+            let expThread = exp["thread"] as? [String: Any] ?? [:]
+            guard let t = info.threads.first(where: { $0.thread == (expThread["thread"] as? String) }) else {
+                throw Failure(message: "big-ch missing renamed thread t-final; found \(info.threads.map(\.thread))")
+            }
+            try assertGolden(t.title == (expThread["title"] as? String), "big-ch thread title mismatch")
+            try assertGolden(t.aliases.sorted() == (expThread["aliases"] as? [String] ?? []).sorted(), "big-ch thread aliases mismatch")
+            try assertGolden(t.comments == (expThread["comments"] as? Int ?? -1), "big-ch thread comments mismatch")
+        }
+    }
+
+    public static func testChannelReaderBoundedLogBoundaryCases() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("trellis-bounded-edge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        // 1. Multi-byte UTF-8 (CJK + emoji) straddling the 64 KiB prefix scan chunk boundary
+        let chunkBoundaryFile = tmp.appendingPathComponent("utf8-boundary.jsonl")
+        let line1 = #"{"seq":1,"ts":"2026-12-31T10:00:01.000Z","kind":"create","by":"main","type":"forum"}"# + "\n"
+        let padTarget = max(0, 65_530 - line1.utf8.count)
+        let padLine = #"{"seq":2,"ts":"2026-12-31T10:00:02.000Z","kind":"progress","by":"w","detail":{"p":""# + String(repeating: "a", count: padTarget) + "\"}}\n"
+        let utf8Control = #"{"seq":3,"ts":"2026-12-31T10:00:03.000Z","kind":"channel","by":"main","action":"title","title":"跨块边界🚀标题"}"# + "\n"
+        let tailSpacer = #"{"seq":4,"ts":"2026-12-31T10:00:04.000Z","kind":"progress","by":"w","detail":{"p":""# + String(repeating: "b", count: 4096) + "\"}}\n"
+        let finalMsg = #"{"seq":5,"ts":"2026-12-31T10:00:05.000Z","kind":"message","by":"main","text":"tail-ok"}"#
+        let combined1 = line1 + padLine + utf8Control + tailSpacer + finalMsg
+        try Data(combined1.utf8).write(to: chunkBoundaryFile)
+        guard let read1 = ChannelReader.readBoundedEventsLog(path: chunkBoundaryFile.path, maxTailBytes: 2048) else {
+            throw Failure(message: "utf8-boundary read returned nil")
+        }
+        let info1 = ChannelReader.parseChannelEvents(
+            jsonlContent: read1,
+            name: "utf8",
+            projectKey: "-tmp-edge",
+            dirPath: tmp.path
+        )
+        try assertGolden(info1.title == "跨块边界🚀标题", "Expected multi-byte title across 64 KiB boundary, got \(info1.title ?? "nil")")
+        // 3. Non-empty final EOF line without trailing newline preserved intact
+        try assertGolden(info1.recentMessages.last?.text == "tail-ok", "Expected non-newline EOF message tail-ok, got \(String(describing: info1.recentMessages.last?.text))")
+
+        // 2. Single huge line (> maxTailBytes) straddling tailOffset without tearing
+        let hugeLineFile = tmp.appendingPathComponent("huge-straddle.jsonl")
+        let hugePrefix = #"{"seq":1,"ts":"2026-12-31T10:00:01.000Z","kind":"create","by":"main","type":"chat"}"# + "\n"
+            + #"{"seq":2,"ts":"2026-12-31T10:00:02.000Z","kind":"spawned","by":"main","as":"w","provider":"codex"}"# + "\n"
+        let hugeStraddle = #"{"seq":3,"ts":"2026-12-31T10:00:03.000Z","kind":"message","by":"main","text":""# + String(repeating: "Z", count: 80_000) + "\"}\n"
+        let hugeTail = #"{"seq":4,"ts":"2026-12-31T10:00:04.000Z","kind":"message","by":"main","to":"w","text":"after-huge"}"#
+        try Data((hugePrefix + hugeStraddle + hugeTail).utf8).write(to: hugeLineFile)
+        guard let read2 = ChannelReader.readBoundedEventsLog(path: hugeLineFile.path, maxTailBytes: 1024) else {
+            throw Failure(message: "huge-straddle read returned nil")
+        }
+        let info2 = ChannelReader.parseChannelEvents(
+            jsonlContent: read2,
+            name: "huge",
+            projectKey: "-tmp-edge",
+            dirPath: tmp.path
+        )
+        try assertGolden(info2.workers.first?.workerId == "w", "Expected spawned worker w preserved with huge straddling line")
+        try assertGolden(info2.recentMessages.contains(where: { $0.seq == 3 && $0.text.count == 80_000 }), "Expected huge straddling line seq 3 intact")
+        try assertGolden(info2.recentMessages.last?.text == "after-huge", "Expected final EOF message after-huge intact")
+    }
 }
 
 #if canImport(Testing)
@@ -562,5 +774,13 @@ extension TrellisCoreTestRunner {
 
 @Test func goldenSessionLifecycleContract() throws {
     try TrellisCoreTestRunner.testGoldenSessionLifecycleContract()
+}
+
+@Test func goldenChannelWorkerContract() throws {
+    try TrellisCoreTestRunner.testGoldenChannelWorkerContract()
+}
+
+@Test func channelReaderBoundedLogBoundaryCases() throws {
+    try TrellisCoreTestRunner.testChannelReaderBoundedLogBoundaryCases()
 }
 #endif

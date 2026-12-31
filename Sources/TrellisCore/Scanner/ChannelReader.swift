@@ -115,8 +115,27 @@ public enum ChannelReader: Sendable {
     public static let globalProjectKey = "_global"
     /// Maximum tail slice read from `events.jsonl` to keep memory bounded on long-lived channels.
     private static let maxTailBytes: UInt64 = 2 * 1024 * 1024
-    /// Head slice preserved when tailing huge logs so the `seq: 1` `create` metadata event is retained.
-    private static let headMetadataBytes = 8 * 1024
+    /// Chunk size used when streaming prefix control events from logs larger than `maxTailBytes`.
+    private static let prefixScanChunkSize = 64 * 1024
+    /// Control event kinds retained from the prefix of logs larger than `maxTailBytes`.
+    private static let prefixControlKinds: Set<String> = [
+        "create",
+        "channel",
+        "context",
+        "spawned",
+        "killed",
+        "done",
+        "error",
+        "turn_started",
+        "turn_finished",
+        "interrupted",
+        "interrupt_requested",
+        "thread",
+    ]
+    /// Fast UTF-8 substring markers corresponding to `prefixControlKinds` (skip bulky `progress`/`message` lines without JSON decoding).
+    private static let prefixControlMarkers: [String] = prefixControlKinds.map { "\"\($0)\"" }
+    /// Interrupt outcomes that leave the worker's active turn running (`mid-turn`).
+    private static let nonAbortingInterruptOutcomes: Set<String> = ["failed", "unsupported", "queued"]
 
     /// Resolves the root directory for Trellis channel stores (`$TRELLIS_CHANNEL_ROOT` or `~/.trellis/channels`).
     public static func defaultChannelRoot(homeDirectory: String? = nil) -> String {
@@ -128,9 +147,17 @@ public enum ChannelReader: Sendable {
     }
 
     /// Derives the Trellis channel project bucket key from an absolute project path.
+    /// Resolves symlinks so macOS `/var` ↔ `/private/var` and symlinked repos match Node's realpath resolution.
     /// Mirrors `Trellis/packages/core/src/channel/internal/store/paths.ts::projectKey`.
     public static func projectKey(for projectPath: String) -> String {
-        let abs = URL(fileURLWithPath: (projectPath as NSString).expandingTildeInPath).standardizedFileURL.path
+        let abs = URL(fileURLWithPath: (projectPath as NSString).expandingTildeInPath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        return sanitizeProjectKey(abs)
+    }
+
+    private static func sanitizeProjectKey(_ abs: String) -> String {
         var out = ""
         out.reserveCapacity(abs.count)
         for ch in abs {
@@ -162,8 +189,17 @@ public enum ChannelReader: Sendable {
 
         let bucketNames: [String]
         if let projectPath {
-            let key = projectKey(for: projectPath)
-            bucketNames = Array(Set([key, globalProjectKey]))
+            let normalizedKey = projectKey(for: projectPath)
+            let rawStdPath = URL(fileURLWithPath: (projectPath as NSString).expandingTildeInPath)
+                .standardizedFileURL
+                .path
+            let rawKey = sanitizeProjectKey(rawStdPath)
+            var seen = Set<String>()
+            var ordered: [String] = []
+            for candidate in [normalizedKey, rawKey, globalProjectKey] where seen.insert(candidate).inserted {
+                ordered.append(candidate)
+            }
+            bucketNames = ordered
         } else {
             guard let entries = try? fm.contentsOfDirectory(atPath: root) else { return [] }
             bucketNames = entries.filter { !$0.hasPrefix(".") && $0 != "_legacy" }
@@ -231,7 +267,7 @@ public enum ChannelReader: Sendable {
 
     // MARK: - Bounded File Reading
 
-    private static func readBoundedEventsLog(path: String) -> String? {
+    internal static func readBoundedEventsLog(path: String, maxTailBytes: UInt64 = maxTailBytes) -> String? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let fileSize = (attrs[.size] as? NSNumber)?.uint64Value
         else {
@@ -245,27 +281,85 @@ public enum ChannelReader: Sendable {
         guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? handle.close() }
 
-        // Preserve first line (`create` event) for channel metadata before reading the bounded tail.
-        let headData = (try? handle.read(upToCount: headMetadataBytes)) ?? Data()
-        let headText = String(decoding: headData, as: UTF8.self)
-        let firstLine = headText.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true)
-            .first.map(String.init) ?? ""
-
         let tailOffset = fileSize - maxTailBytes
+        var retainedPrefixLines: [String] = []
+        var lineBuffer = Data()
+        var currentLineStart: UInt64 = 0
+        var scannedOffset: UInt64 = 0
+        var tailBoundaryOffset: UInt64 = tailOffset
+        var foundBoundary = false
+
+        while !foundBoundary {
+            guard let chunk = try? handle.read(upToCount: prefixScanChunkSize), !chunk.isEmpty else {
+                tailBoundaryOffset = currentLineStart
+                foundBoundary = true
+                break
+            }
+
+            var chunkCursor = chunk.startIndex
+            while let nlIdx = chunk[chunkCursor...].firstIndex(of: 0x0A) {
+                let lineEnd = scannedOffset + UInt64(chunk.distance(from: chunk.startIndex, to: nlIdx))
+                if lineEnd >= tailOffset {
+                    // Never tear or skip a line straddling `tailOffset`; let the tail slice own it verbatim.
+                    tailBoundaryOffset = currentLineStart
+                    foundBoundary = true
+                    break
+                }
+
+                lineBuffer.append(contentsOf: chunk[chunkCursor..<nlIdx])
+                if !lineBuffer.isEmpty, let line = retainPrefixControlLineIfNeeded(lineBuffer) {
+                    retainedPrefixLines.append(line)
+                }
+                lineBuffer.removeAll(keepingCapacity: lineBuffer.count <= prefixScanChunkSize)
+
+                let nextIdx = chunk.index(after: nlIdx)
+                currentLineStart = lineEnd + 1
+                chunkCursor = nextIdx
+            }
+
+            if !foundBoundary {
+                let remaining = chunk[chunkCursor...]
+                if !remaining.isEmpty {
+                    lineBuffer.append(contentsOf: remaining)
+                }
+                scannedOffset += UInt64(chunk.count)
+                if scannedOffset >= fileSize {
+                    tailBoundaryOffset = currentLineStart
+                    foundBoundary = true
+                }
+            }
+        }
+
         do {
-            try handle.seek(toOffset: tailOffset)
+            try handle.seek(toOffset: tailBoundaryOffset)
         } catch {
-            return firstLine.isEmpty ? nil : firstLine
+            return retainedPrefixLines.isEmpty ? nil : retainedPrefixLines.joined(separator: "\n")
         }
 
         let tailData = (try? handle.readToEnd()) ?? Data()
-        var tailText = String(decoding: tailData, as: UTF8.self)
-        // Drop potentially torn partial line at the seek boundary.
-        if let firstNewline = tailText.firstIndex(of: "\n") {
-            tailText = String(tailText[tailText.index(after: firstNewline)...])
-        }
+        let tailText = String(decoding: tailData, as: UTF8.self)
 
-        return firstLine.isEmpty ? tailText : (firstLine + "\n" + tailText)
+        if retainedPrefixLines.isEmpty {
+            return tailText
+        }
+        return retainedPrefixLines.joined(separator: "\n") + "\n" + tailText
+    }
+
+    private static func retainPrefixControlLineIfNeeded(_ lineData: Data) -> String? {
+        let raw = String(decoding: lineData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        guard prefixControlMarkers.contains(where: { raw.contains($0) }) else {
+            return nil
+        }
+        guard let jsonData = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+              let kind = obj["kind"] as? String,
+              prefixControlKinds.contains(kind)
+        else {
+            return nil
+        }
+        return raw
     }
 
     // MARK: - Event Reduction
@@ -553,6 +647,7 @@ public enum ChannelReader: Sendable {
 
         for ev in events {
             guard let ident = identifyWorker(ev) else { continue }
+            let existedBefore = accMap[ident.id] != nil
             var acc: WorkerAccumulator
             if let existing = accMap[ident.id] {
                 acc = existing
@@ -573,6 +668,16 @@ public enum ChannelReader: Sendable {
                 )
             }
 
+            // Terminal-state absorption: once terminal, ignore all events except respawn (`spawned`)
+            // and `killed` refining a supervisor `error` into `crashed`/`killed`.
+            if acc.state.isTerminal {
+                let isRespawn = ev.kind == "spawned"
+                let isKilledRefinement = ev.kind == "killed" && acc.state.lifecycle == .error
+                if !isRespawn && !isKilledRefinement {
+                    continue
+                }
+            }
+
             if let d = ev.tsDate { acc.state.updatedAt = d }
             acc.state.lastSeq = ev.seq
 
@@ -589,6 +694,9 @@ public enum ChannelReader: Sendable {
                 acc.state.spawnedAt = ev.tsDate
                 acc.state.idleSince = ev.tsDate
                 acc.state.startedBy = ev.by
+                if existedBefore {
+                    acc.consumedInputSeq = max(0, ev.seq - 1)
+                }
                 if let provider = ev.dict["provider"] as? String { acc.state.provider = provider }
                 if let agent = ev.dict["agent"] as? String { acc.state.agent = agent }
                 if let rawPolicy = ev.dict["inboxPolicy"] as? String,
@@ -604,33 +712,54 @@ public enum ChannelReader: Sendable {
                 if let inputSeq = intValue(ev.dict["inputSeq"]), inputSeq > acc.consumedInputSeq {
                     acc.consumedInputSeq = inputSeq
                 }
-            case "turn_finished", "interrupted":
+            case "turn_finished":
+                if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
+                acc.state.activity = .idle
+                acc.state.activeTurnId = nil
+                acc.state.activeTurnStartedAt = nil
+                acc.state.idleSince = ev.tsDate
+            case "interrupted":
+                if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
+                let outcome = ev.dict["outcome"] as? String
+                if let outcome, nonAbortingInterruptOutcomes.contains(outcome) {
+                    // Interrupt did not abort the active turn (`failed` / `unsupported` / `queued`).
+                    break
+                }
                 acc.state.activity = .idle
                 acc.state.activeTurnId = nil
                 acc.state.activeTurnStartedAt = nil
                 acc.state.idleSince = ev.tsDate
             case "done":
-                acc.state.activity = .idle
-                acc.state.activeTurnId = nil
-                acc.state.activeTurnStartedAt = nil
                 if (ev.dict["synthesized"] as? Bool) == true {
+                    acc.state.activity = .idle
+                    acc.state.activeTurnId = nil
+                    acc.state.activeTurnStartedAt = nil
                     acc.state.lifecycle = .done
                     acc.state.exitCode = intValue(ev.dict["exit_code"]) ?? acc.state.exitCode
                     acc.state.idleSince = nil
                 } else {
+                    if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
+                    acc.state.activity = .idle
+                    acc.state.activeTurnId = nil
+                    acc.state.activeTurnStartedAt = nil
                     acc.state.idleSince = ev.tsDate
                 }
             case "error":
-                acc.state.activity = .idle
-                acc.state.activeTurnId = nil
-                acc.state.activeTurnStartedAt = nil
-                if let msg = ev.dict["message"] as? String { acc.state.lastError = msg }
                 if (ev.dict["synthesized"] as? Bool) == true || ev.by.hasPrefix("supervisor:") {
+                    acc.state.activity = .idle
+                    acc.state.activeTurnId = nil
+                    acc.state.activeTurnStartedAt = nil
+                    if let msg = ev.dict["message"] as? String { acc.state.lastError = msg }
                     acc.state.lifecycle = .error
                     acc.state.exitCode = intValue(ev.dict["exit_code"]) ?? acc.state.exitCode
                     acc.state.signal = (ev.dict["exit_signal"] as? String) ?? acc.state.signal
                     acc.state.idleSince = nil
                 } else {
+                    if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
+                    acc.state.activity = .idle
+                    acc.state.activeTurnId = nil
+                    acc.state.activeTurnStartedAt = nil
+                    if let msg = ev.dict["message"] as? String { acc.state.lastError = msg }
                     acc.state.idleSince = ev.tsDate
                 }
             case "killed":
@@ -700,6 +829,11 @@ public enum ChannelReader: Sendable {
         }
 
         return workers.map(\.state).sorted { $0.workerId < $1.workerId }
+    }
+
+    private static func isStaleTurnEvent(_ ev: RawEvent, activeTurnId: String?) -> Bool {
+        guard let evTurnId = ev.dict["turnId"] as? String, let activeTurnId else { return false }
+        return evTurnId != activeTurnId
     }
 
     private static func countGreater(inSorted array: [Int], than value: Int) -> Int {

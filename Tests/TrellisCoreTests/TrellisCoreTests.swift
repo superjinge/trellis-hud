@@ -1514,6 +1514,8 @@ public enum TrellisCoreTestRunner {
         try testGoldenHookEventsContract()
         try testGoldenWorkflowSelectionAndUTF8Contract()
         try testGoldenSessionLifecycleContract()
+        try testGoldenChannelWorkerContract()
+        try testChannelReaderBoundedLogBoundaryCases()
         try testHUDPresentationOverlayAndEscapeInvariants()
         try testHUDPresentationAnimationHoverAndModeTransitions()
         try testPointerGestureCornersDragTapAndCancellation()
