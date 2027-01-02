@@ -706,6 +706,39 @@ public struct ChecklistItem: Sendable, Codable, Equatable, Identifiable, Hashabl
     }
 }
 
+public enum ContextEntryKind: String, Sendable, Codable, Equatable, Hashable {
+    case spec
+    case research
+    case skill
+    case other
+}
+
+public struct ContextManifestItem: Sendable, Codable, Equatable, Identifiable, Hashable {
+    public var id: String { "\(sourceManifest)::\(file)" }
+    public var sourceManifest: String
+    public var file: String
+    public var reason: String
+    public var kind: ContextEntryKind
+    public var existsOnDisk: Bool
+    public var resolvedPath: String
+
+    public init(
+        sourceManifest: String,
+        file: String,
+        reason: String,
+        kind: ContextEntryKind,
+        existsOnDisk: Bool,
+        resolvedPath: String
+    ) {
+        self.sourceManifest = sourceManifest
+        self.file = file
+        self.reason = reason
+        self.kind = kind
+        self.existsOnDisk = existsOnDisk
+        self.resolvedPath = resolvedPath
+    }
+}
+
 public struct TaskArtifacts: Sendable, Codable, Equatable, Hashable {
     public var hasPrd: Bool
     public var hasDesign: Bool

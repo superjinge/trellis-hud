@@ -30,9 +30,34 @@ public struct L10n: Sendable, Equatable {
     public func tabTitle(_ tab: WorkbenchTab) -> String {
         switch tab {
         case .flow: return t("Flow", "流程")
-        case .live: return t("Live", "实时")
+        case .live: return t("Live", "实时协作")
         case .docsSpecs: return t("Docs & Specs", "文档与规范")
         case .history: return t("History", "历史")
+        }
+    }
+
+    public func workerLifecycleLabel(_ lifecycle: ChannelWorkerLifecycle) -> String {
+        switch lifecycle {
+        case .starting: return t("starting", "启动中")
+        case .running: return t("running", "运行中")
+        case .done: return t("done", "已完成")
+        case .error: return t("error", "异常")
+        case .killed: return t("killed", "已终止")
+        case .crashed: return t("crashed", "已崩溃")
+        }
+    }
+
+    public func threadActionLabel(_ action: String?) -> String {
+        switch action?.lowercased() {
+        case "opened": return t("opened", "发起")
+        case "comment": return t("comment", "评论")
+        case "status": return t("status", "状态")
+        case "summary": return t("summary", "结论")
+        case "labels": return t("labels", "标签")
+        case "assignees": return t("assignees", "指派")
+        case "processed": return t("processed", "已处理")
+        case "rename": return t("rename", "重命名")
+        default: return t("thread", "讨论")
         }
     }
 
@@ -51,6 +76,25 @@ public struct L10n: Sendable, Equatable {
         case .execute: return t("Exec", "执行")
         case .finish: return t("Finish", "收尾")
         case .archive: return t("Archive", "归档")
+        }
+    }
+
+    public func threadStatusLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "open": return t("open", "开放")
+        case "closed", "done", "resolved": return t("closed", "已结")
+        default: return status
+        }
+    }
+
+    public func taskStatusLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "planning": return t("planning", "规划中")
+        case "in_progress": return t("in_progress", "执行中")
+        case "active": return t("active", "进行中")
+        case "completed": return t("completed", "已完成")
+        case "archived": return t("archived", "已归档")
+        default: return status
         }
     }
 
@@ -87,14 +131,14 @@ public struct L10n: Sendable, Equatable {
 
     public func modeLabel(_ mode: PresentationMode) -> String {
         switch mode {
-        case .notch: return t("Notch", "刘海")
+        case .notch: return t("Notch", "顶栏")
         case .edgePill: return t("Edge Pill", "吸边胶囊")
         }
     }
 
     public func modeFullLabel(_ mode: PresentationMode) -> String {
         switch mode {
-        case .notch: return t("Notch HUD", "刘海 HUD")
+        case .notch: return t("Notch HUD", "顶栏刘海")
         case .edgePill: return t("Edge Pill", "吸边胶囊")
         }
     }

@@ -44,6 +44,7 @@ public final class HUDStore {
     }
     public var selectedTab: WorkbenchTab = .flow
     public var docsSubMode: DocsSubMode = .taskDocs
+    public var pendingHistoryTaskSelectionId: String? = nil
     public var showMenuBarIcon: Bool
     public var launchAtLoginStatus: LaunchAtLoginStatus
     public var isUpdatingLaunchAtLogin: Bool = false
@@ -410,7 +411,15 @@ public final class HUDStore {
     public var selectedChannel: ChannelInfo? { runtime.selectedChannel }
     public var attentionSessions: [AgentSessionState] { runtime.attentionSessions }
     public var attentionCount: Int { runtime.attentionCount }
-    public var activeAgentCount: Int { runtime.activeAgentCount }
+    public var activeChannelWorkerCount: Int {
+        runtime.liveChannelWorkerCount(projectPath: selectedProject?.path)
+    }
+    public var ghostChannelWorkerCount: Int {
+        runtime.ghostChannelWorkerCount(projectPath: selectedProject?.path)
+    }
+    public var activeAgentCount: Int {
+        runtime.activeAgentCount + activeChannelWorkerCount
+    }
 
     public var globalStatus: RuntimeStatus {
         if let top = activeSessions.max(by: { lhs, rhs in
@@ -420,6 +429,9 @@ public final class HUDStore {
             return lhs.updatedAt < rhs.updatedAt
         }) {
             return top.status
+        }
+        if activeChannelWorkerCount > 0 {
+            return .working
         }
         if let task = selectedTask {
             return task.isDone ? .done : .idle
@@ -457,12 +469,27 @@ public final class HUDStore {
 
     public var currentTaskActivities: [ActivityEntry] {
         guard let task = selectedTask else { return recentActivities }
-        let taskMatches = recentActivities.filter { entry in
-            entry.projectPath == task.projectPath && (entry.taskId == task.dir || entry.taskId == task.record.id)
+        let normalizedTaskProject = ConfigStore.normalizePath(task.projectPath)
+        let projectMatches = recentActivities.filter {
+            ConfigStore.normalizePath($0.projectPath) == normalizedTaskProject
         }
-        if !taskMatches.isEmpty { return taskMatches }
-        let projectMatches = recentActivities.filter { $0.projectPath == task.projectPath }
-        return projectMatches.isEmpty ? recentActivities : projectMatches
+        let taskMatches = projectMatches.filter { entry in
+            entry.taskId == task.dir || entry.taskId == task.record.id
+        }
+        return taskMatches.isEmpty ? projectMatches : taskMatches
+    }
+
+    public var taskExecutionProjection: TaskExecutionProjection {
+        TaskExecutionProjector.project(
+            task: selectedTask,
+            projectPath: selectedProject?.path,
+            allTasks: allProjectTasks,
+            channels: channels,
+            activeSessions: activeSessions,
+            recentActivities: recentActivities,
+            specs: specs,
+            gitStatus: gitStatus
+        )
     }
 
     // MARK: Single FSEvents Ingress Seam
@@ -525,6 +552,198 @@ public final class HUDStore {
     public func selectProject(_ path: String?) { workspace.selectProject(path) }
     public func selectTask(_ id: String?) { workspace.selectTask(id) }
     public func selectChannel(_ id: String?) { runtime.selectChannel(id) }
+    public func openChannelInLiveTab(_ channelId: String, workerId: String? = nil, threadId: String? = nil) {
+        runtime.selectChannel(channelId)
+        runtime.focusedWorkerId = workerId
+        runtime.focusedThreadId = threadId
+        selectedTab = .live
+    }
+
+    /// Resolves a task slug or relative `.trellis/tasks/...` ref across active & archived tasks and switches tab cleanly.
+    public func openTaskReference(_ rawRef: String, projectHint: String? = nil) {
+        let trimmed = rawRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let slug = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+
+        if let hint = projectHint, !hint.isEmpty {
+            let normHint = ConfigStore.normalizePath(hint)
+            if selectedProject?.path != normHint, projects.contains(where: { $0.path == normHint }) {
+                selectProject(normHint)
+            }
+        }
+
+        if let activeMatch = activeTasks.first(where: { task in
+            task.dir.lowercased() == slug
+                || (task.dir as NSString).lastPathComponent.lowercased() == slug
+                || task.record.id.lowercased() == slug
+                || trimmed.lowercased().hasSuffix("/\((task.dir as NSString).lastPathComponent.lowercased())")
+        }) {
+            selectTask(activeMatch.id)
+            selectedTab = .flow
+            return
+        }
+
+        if let archivedMatch = archivedTasks.first(where: { task in
+            task.dir.lowercased() == slug
+                || (task.dir as NSString).lastPathComponent.lowercased() == slug
+                || task.record.id.lowercased() == slug
+                || trimmed.lowercased().hasSuffix("/\((task.dir as NSString).lastPathComponent.lowercased())")
+        }) {
+            pendingHistoryTaskSelectionId = archivedMatch.id
+            selectedTab = .history
+            return
+        }
+
+        // Archived tasks may not be scanned yet; route to History with slug hint
+        history.refreshHistoryIfNeeded(for: selectedProjectPath)
+        pendingHistoryTaskSelectionId = slug
+        selectedTab = .history
+        showToast(l10n.t("Opening task in History: \(slug)", "正在「历史」中查找任务：\(slug)"))
+    }
+
+    public func loadContextManifests(for task: TaskSnapshot) async -> [ContextManifestItem] {
+        let currentProvider = provider
+        return await Task.detached(priority: .userInitiated) {
+            currentProvider.loadContextManifests(task)
+        }.value
+    }
+
+    public func loadWorkerLog(channel: ChannelInfo, workerId: String) async -> ChannelWorkerLogSnapshot {
+        await runtime.loadWorkerLog(channel: channel, workerId: workerId)
+    }
+
+    public func interruptChannelWorker(
+        channel: ChannelInfo,
+        workerId: String,
+        message: String,
+        asSender: String = "hud"
+    ) {
+        guard !runtime.isChannelActionRunning else { return }
+        let cwd = channel.cwd ?? selectedProject?.path ?? NSHomeDirectory()
+        runtime.isChannelActionRunning = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.interruptChannelWorker(
+                cwd,
+                channel.name,
+                channel.scope,
+                workerId,
+                asSender,
+                message
+            )
+            guard let self else { return }
+            self.runtime.isChannelActionRunning = false
+            self.showToast(
+                result.success
+                    ? self.l10n.t("Interrupt sent to \(workerId)", "已向 \(workerId) 发送中断指令")
+                    : (result.message.isEmpty ? result.stderr : result.message),
+                isError: !result.success
+            )
+            self.refreshChannelsOnly()
+        }
+    }
+
+    public func killChannelWorker(
+        channel: ChannelInfo,
+        workerId: String,
+        force: Bool = false
+    ) {
+        guard !runtime.isChannelActionRunning else { return }
+        let cwd = channel.cwd ?? selectedProject?.path ?? NSHomeDirectory()
+        runtime.isChannelActionRunning = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.killChannelWorker(
+                cwd,
+                channel.name,
+                channel.scope,
+                workerId,
+                force
+            )
+            guard let self else { return }
+            self.runtime.isChannelActionRunning = false
+            self.showToast(
+                result.success
+                    ? self.l10n.t(
+                        force ? "Force-killed \(workerId)" : "Stopped \(workerId)",
+                        force ? "已强制终止 \(workerId)" : "已终止 \(workerId)"
+                    )
+                    : (result.message.isEmpty ? result.stderr : result.message),
+                isError: !result.success
+            )
+            self.refreshChannelsOnly()
+        }
+    }
+
+    public func sendChannelMessage(
+        channel: ChannelInfo,
+        toWorkers: [String],
+        text: String,
+        asSender: String = "hud"
+    ) {
+        guard !runtime.isChannelActionRunning else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let cwd = channel.cwd ?? selectedProject?.path ?? NSHomeDirectory()
+        runtime.isChannelActionRunning = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.sendChannelMessage(
+                cwd,
+                channel.name,
+                channel.scope,
+                asSender,
+                toWorkers,
+                trimmed
+            )
+            guard let self else { return }
+            self.runtime.isChannelActionRunning = false
+            self.showToast(
+                result.success
+                    ? self.l10n.t("Message sent to \(channel.name)", "已发送消息至 \(channel.name)")
+                    : (result.message.isEmpty ? result.stderr : result.message),
+                isError: !result.success
+            )
+            self.refreshChannelsOnly()
+        }
+    }
+
+    public func postChannelThread(
+        channel: ChannelInfo,
+        thread: String,
+        action: String,
+        status: String? = nil,
+        summary: String? = nil,
+        text: String? = nil,
+        asSender: String = "hud"
+    ) {
+        guard !runtime.isChannelActionRunning else { return }
+        let cwd = channel.cwd ?? selectedProject?.path ?? NSHomeDirectory()
+        runtime.isChannelActionRunning = true
+        let currentProvider = provider
+        Task { [weak self] in
+            let result = await currentProvider.postChannelThread(
+                cwd,
+                channel.name,
+                channel.scope,
+                asSender,
+                thread,
+                action,
+                status,
+                summary,
+                text
+            )
+            guard let self else { return }
+            self.runtime.isChannelActionRunning = false
+            self.showToast(
+                result.success
+                    ? self.l10n.t("Posted to \(thread)", "已更新讨论 \(thread)")
+                    : (result.message.isEmpty ? result.stderr : result.message),
+                isError: !result.success
+            )
+            self.refreshChannelsOnly()
+        }
+    }
     public func selectSpec(_ relativePath: String?) { workspace.selectSpec(relativePath) }
     public func openSpecInDocsTab(_ specPath: String) { workspace.openSpecInDocsTab(specPath) }
     public func openTaskDocInDocsTab(_ relativePath: String) { workspace.openTaskDocInDocsTab(relativePath) }

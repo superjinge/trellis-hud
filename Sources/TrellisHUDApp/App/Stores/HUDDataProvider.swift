@@ -102,6 +102,12 @@ public struct HUDDataProvider: Sendable {
     public var runSpecCheck: @Sendable (String) async -> ActionResult
     public var runWorkflowCheck: @Sendable (String) async -> ActionResult
     public var runProjectUpdate: @Sendable (String, TrellisUpdateMode) async -> ActionResult
+    public var loadContextManifests: @Sendable (TaskSnapshot) -> [ContextManifestItem]
+    public var loadWorkerLog: @Sendable (String, String) -> ChannelWorkerLogSnapshot
+    public var interruptChannelWorker: @Sendable (String, String, ChannelScope, String, String, String) async -> ActionResult
+    public var killChannelWorker: @Sendable (String, String, ChannelScope, String, Bool) async -> ActionResult
+    public var sendChannelMessage: @Sendable (String, String, ChannelScope, String, [String], String) async -> ActionResult
+    public var postChannelThread: @Sendable (String, String, ChannelScope, String, String, String, String?, String?, String?) async -> ActionResult
     public var getHookStatuses: @Sendable () -> [AgentHookStatusInfo]
     public var configureHook: @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo
     public var getLaunchAtLoginStatus: @Sendable () -> LaunchAtLoginStatus
@@ -143,6 +149,24 @@ public struct HUDDataProvider: Sendable {
                 message: "Not configured"
             )
         },
+        loadContextManifests: @escaping @Sendable (TaskSnapshot) -> [ContextManifestItem] = {
+            ProjectScanner.loadContextManifests(task: $0)
+        },
+        loadWorkerLog: @escaping @Sendable (String, String) -> ChannelWorkerLogSnapshot = { dirPath, workerId in
+            ChannelReader.loadWorkerLogTail(channelDirPath: dirPath, workerId: workerId)
+        },
+        interruptChannelWorker: @escaping @Sendable (String, String, ChannelScope, String, String, String) async -> ActionResult = { _, _, _, _, _, _ in
+            ActionResult(success: false, action: .interruptWorker, exitCode: 1, message: "Not configured")
+        },
+        killChannelWorker: @escaping @Sendable (String, String, ChannelScope, String, Bool) async -> ActionResult = { _, _, _, _, _ in
+            ActionResult(success: false, action: .killWorker, exitCode: 1, message: "Not configured")
+        },
+        sendChannelMessage: @escaping @Sendable (String, String, ChannelScope, String, [String], String) async -> ActionResult = { _, _, _, _, _, _ in
+            ActionResult(success: false, action: .sendChannelMessage, exitCode: 1, message: "Not configured")
+        },
+        postChannelThread: @escaping @Sendable (String, String, ChannelScope, String, String, String, String?, String?, String?) async -> ActionResult = { _, _, _, _, _, _, _, _, _ in
+            ActionResult(success: false, action: .postChannelThread, exitCode: 1, message: "Not configured")
+        },
         getHookStatuses: @escaping @Sendable () -> [AgentHookStatusInfo],
         configureHook: @escaping @Sendable (AgentKind, Bool) throws -> AgentHookStatusInfo,
         getLaunchAtLoginStatus: @escaping @Sendable () -> LaunchAtLoginStatus = { LaunchAtLoginStatus() },
@@ -167,6 +191,12 @@ public struct HUDDataProvider: Sendable {
         self.runSpecCheck = runSpecCheck
         self.runWorkflowCheck = runWorkflowCheck
         self.runProjectUpdate = runProjectUpdate
+        self.loadContextManifests = loadContextManifests
+        self.loadWorkerLog = loadWorkerLog
+        self.interruptChannelWorker = interruptChannelWorker
+        self.killChannelWorker = killChannelWorker
+        self.sendChannelMessage = sendChannelMessage
+        self.postChannelThread = postChannelThread
         self.getHookStatuses = getHookStatuses
         self.configureHook = configureHook
         self.getLaunchAtLoginStatus = getLaunchAtLoginStatus
@@ -223,7 +253,7 @@ public struct HUDDataProvider: Sendable {
                 return (report.specs, report.gitStatus)
             },
             scanChannels: {
-                ChannelReader.scanChannels(projectPath: nil, includeEphemeral: false, maxRecentMessages: 50)
+                ChannelReader.scanChannels(projectPath: nil, includeEphemeral: false, maxRecentMessages: 120)
             },
             scanJournals: { projectPath in
                 MemoryReader.scanJournals(projectPath: projectPath)
@@ -268,6 +298,54 @@ public struct HUDDataProvider: Sendable {
                 case .safeCreateNew:
                     return await actionRunner.runCreateNewTrellisUpdate(projectPath: projectPath)
                 }
+            },
+            loadContextManifests: { task in
+                ProjectScanner.loadContextManifests(task: task)
+            },
+            loadWorkerLog: { dirPath, workerId in
+                ChannelReader.loadWorkerLogTail(channelDirPath: dirPath, workerId: workerId)
+            },
+            interruptChannelWorker: { projectPath, channel, scope, worker, asSender, message in
+                await actionRunner.interruptWorker(
+                    projectPath: projectPath,
+                    channel: channel,
+                    scope: scope,
+                    worker: worker,
+                    asSender: asSender,
+                    message: message
+                )
+            },
+            killChannelWorker: { projectPath, channel, scope, worker, force in
+                await actionRunner.killWorker(
+                    projectPath: projectPath,
+                    channel: channel,
+                    scope: scope,
+                    worker: worker,
+                    force: force
+                )
+            },
+            sendChannelMessage: { projectPath, channel, scope, asSender, toWorkers, text in
+                await actionRunner.sendChannelMessage(
+                    projectPath: projectPath,
+                    channel: channel,
+                    scope: scope,
+                    asSender: asSender,
+                    toWorkers: toWorkers,
+                    text: text
+                )
+            },
+            postChannelThread: { projectPath, channel, scope, asSender, thread, action, status, summary, text in
+                await actionRunner.postForumThread(
+                    projectPath: projectPath,
+                    channel: channel,
+                    scope: scope,
+                    asSender: asSender,
+                    thread: thread,
+                    action: action,
+                    status: status,
+                    summary: summary,
+                    text: text
+                )
             },
             getHookStatuses: {
                 installer.allStatuses().map { st in

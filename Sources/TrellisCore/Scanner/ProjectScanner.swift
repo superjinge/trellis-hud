@@ -910,6 +910,71 @@ public enum ProjectScanner: Sendable {
         }
     }
 
+    /// Parses `implement.jsonl` and `check.jsonl` entries for a task, resolving each path against
+    /// the task's worktree (when present) or project root (or `~/` for global skill roots) and verifying existence.
+    public static func loadContextManifests(task: TaskSnapshot) -> [ContextManifestItem] {
+        let baseRoot = task.existingWorktreePath ?? task.projectPath
+        let taskDir = task.taskDirectoryPath
+        let fm = FileManager.default
+        var items: [ContextManifestItem] = []
+
+        for manifestName in ["implement.jsonl", "check.jsonl"] {
+            let manifestPath = (taskDir as NSString).appendingPathComponent(manifestName)
+            guard let content = try? String(contentsOfFile: manifestPath, encoding: .utf8) else {
+                continue
+            }
+            for rawLine in content.components(separatedBy: .newlines) {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty,
+                      let data = trimmed.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rawFile = (obj["file"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawFile.isEmpty
+                else { continue }
+                let reason = ((obj["reason"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedFile = rawFile.replacingOccurrences(of: "\\", with: "/")
+                let resolved: String
+                if normalizedFile.hasPrefix("/") || normalizedFile.hasPrefix("~") {
+                    resolved = ConfigStore.normalizePath(normalizedFile)
+                } else {
+                    resolved = ConfigStore.normalizePath(
+                        URL(fileURLWithPath: baseRoot, isDirectory: true)
+                            .appendingPathComponent(normalizedFile)
+                            .path
+                    )
+                }
+                var isDir: ObjCBool = false
+                let exists = fm.fileExists(atPath: resolved, isDirectory: &isDir) && !isDir.boolValue
+                let kind = classifyContextEntry(normalizedFile)
+                items.append(
+                    ContextManifestItem(
+                        sourceManifest: manifestName,
+                        file: normalizedFile,
+                        reason: reason,
+                        kind: kind,
+                        existsOnDisk: exists,
+                        resolvedPath: resolved
+                    )
+                )
+            }
+        }
+        return items
+    }
+
+    private static func classifyContextEntry(_ normalizedPath: String) -> ContextEntryKind {
+        let lower = normalizedPath.lowercased()
+        if lower.hasPrefix(".trellis/spec/") || lower.hasPrefix("spec/") || lower.contains("/spec/") {
+            return .spec
+        }
+        if lower.contains("/research/") || lower.hasPrefix("research/") {
+            return .research
+        }
+        if lower.hasSuffix("/skill.md") || lower.contains("/skills/") {
+            return .skill
+        }
+        return .other
+    }
+
     private static func collectJsonlFileRefs(path: String) -> [String] {
         guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
         var seen = Set<String>()

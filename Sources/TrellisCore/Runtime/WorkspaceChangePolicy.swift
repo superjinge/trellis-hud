@@ -328,6 +328,11 @@ public enum WorkspaceChangeClassifier: Sendable {
         guard inChannels else { return false }
         return path.hasSuffix(".jsonl")
             || path.hasSuffix(".json")
+            || path.hasSuffix(".seq")
+            || path.hasSuffix(".pid")
+            || path.hasSuffix(".worker-pid")
+            || path.hasSuffix(".inbox-cursor")
+            || path.hasSuffix(".log")
             || path.hasSuffix("/channels")
             || path == normalizedChannelsRoot
     }

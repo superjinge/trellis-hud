@@ -332,6 +332,8 @@ public enum ActionKind: String, Sendable, Codable, Equatable, Hashable {
     case trellisUpdateCreateNew
     case interruptWorker
     case killWorker
+    case sendChannelMessage
+    case postChannelThread
     case custom
 }
 

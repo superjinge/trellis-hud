@@ -38,9 +38,12 @@ public struct NotchAmbientView: View {
     // MARK: Hardware Notch Ears Layout
 
     private var hardwareNotchLayout: some View {
-        HStack(spacing: 0) {
+        let earFlare: CGFloat = 7
+        let bottomRadius: CGFloat = 11
+
+        return HStack(spacing: 0) {
             // Left ear: breathing status LED + real workflow phase
-            HStack(spacing: 6) {
+            HStack(spacing: 5.5) {
                 statusDot
                 Text(store.ambientPhaseLabel)
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -48,49 +51,73 @@ public struct NotchAmbientView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 8)
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
             .frame(width: earWidth, alignment: .leading)
 
             // Hardware notch dead-zone spacer
             Color.clear
                 .frame(width: metrics.notchWidth)
 
-            // Right ear: attention pill OR active agent count + subtle title
-            HStack(spacing: 6) {
+            // Right ear: compact task code + attention pill / active count / short slug
+            HStack(spacing: 5) {
                 Spacer(minLength: 0)
                 if store.attentionCount > 0 {
+                    if let code = shortTaskCode {
+                        Text(code)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
                     attentionPill
                 } else if store.activeAgentCount > 0 {
-                    HStack(spacing: 4) {
+                    if let code = shortTaskCode {
+                        Text(code)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.62))
+                            .lineLimit(1)
+                    }
+                    HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 9, weight: .bold))
                             .foregroundStyle(statusColor)
                         Text("\(store.activeAgentCount)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.9))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.92))
                     }
                 } else {
-                    Text(store.ambientTaskTitle)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.72))
+                    Text(shortTaskCode ?? store.ambientTaskTitle)
+                        .font(.system(size: 10, weight: .medium, design: shortTaskCode != nil ? .monospaced : .default))
+                        .foregroundStyle(.white.opacity(0.76))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 12)
+            .padding(.leading, 6)
+            .padding(.trailing, 14)
             .frame(width: earWidth, alignment: .trailing)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
-            NotchWingShape(bottomRadius: 12)
+            NotchWingShape(earFlare: earFlare, bottomRadius: bottomRadius)
                 .fill(Color.black)
         )
         .overlay(
-            NotchWingShape(bottomRadius: 12)
-                .strokeBorder(borderColor, lineWidth: 0.75)
+            NotchWingBorderShape(earFlare: earFlare, bottomRadius: bottomRadius)
+                .stroke(borderColor, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, lineJoin: .round))
         )
+    }
+
+    private var shortTaskCode: String? {
+        guard let dir = store.selectedTask?.dir, !dir.isEmpty else { return nil }
+        let slug = (dir as NSString).lastPathComponent
+        let parts = slug.split(separator: "-")
+        if parts.count >= 2, parts[0].allSatisfy(\.isNumber), parts[1].allSatisfy(\.isNumber) {
+            return "\(parts[0])-\(parts[1])"
+        }
+        if slug.count <= 10 { return slug }
+        return String(slug.prefix(10))
     }
 
     // MARK: Subcomponents
@@ -119,7 +146,7 @@ public struct NotchAmbientView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(
-            Capsule()
+            Capsule(style: .circular)
                 .fill(statusColor)
         )
     }
@@ -160,40 +187,72 @@ public struct NotchAmbientView: View {
     }
 }
 
-/// Top-flush shape with softly rounded bottom corners so the HUD visually merges with the MacBook notch bezel.
-private struct NotchWingShape: InsettableShape {
+/// Top-flush silhouette with concave top outer ears and softly rounded bottom corners matching MacBook Pro notch hardware.
+private struct NotchWingShape: Shape {
+    var earFlare: CGFloat
     var bottomRadius: CGFloat
-    var insetAmount: CGFloat = 0
-
-    func inset(by amount: CGFloat) -> NotchWingShape {
-        var copy = self
-        copy.insetAmount += amount
-        return copy
-    }
 
     func path(in rect: CGRect) -> Path {
-        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
-        let radius = min(bottomRadius, min(r.width / 2, r.height))
+        let flare = min(earFlare, min(rect.width / 8, rect.height / 2))
+        let br = min(bottomRadius, min((rect.width - flare * 2) / 2, rect.height - flare))
         var path = Path()
-        path.move(to: CGPoint(x: r.minX, y: r.minY))
-        path.addLine(to: CGPoint(x: r.maxX, y: r.minY))
-        path.addLine(to: CGPoint(x: r.maxX, y: r.maxY - radius))
-        path.addArc(
-            center: CGPoint(x: r.maxX - radius, y: r.maxY - radius),
-            radius: radius,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - flare, y: rect.minY + flare),
+            control: CGPoint(x: rect.maxX - flare, y: rect.minY)
         )
-        path.addLine(to: CGPoint(x: r.minX + radius, y: r.maxY))
-        path.addArc(
-            center: CGPoint(x: r.minX + radius, y: r.maxY - radius),
-            radius: radius,
-            startAngle: .degrees(90),
-            endAngle: .degrees(180),
-            clockwise: false
+        path.addLine(to: CGPoint(x: rect.maxX - flare, y: rect.maxY - br))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - flare - br, y: rect.maxY),
+            control: CGPoint(x: rect.maxX - flare, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + flare + br, y: rect.maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX + flare, y: rect.maxY - br),
+            control: CGPoint(x: rect.minX + flare, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + flare, y: rect.minY + flare))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX, y: rect.minY),
+            control: CGPoint(x: rect.minX + flare, y: rect.minY)
         )
         path.closeSubpath()
+        return path
+    }
+}
+
+/// Open U-shaped contour border along ears, sides, and bottom only — never draws a seam along the top screen edge.
+private struct NotchWingBorderShape: Shape {
+    var earFlare: CGFloat
+    var bottomRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let r = rect.insetBy(dx: 0.45, dy: 0)
+        let maxY = rect.maxY - 0.45
+        let flare = min(earFlare, min(r.width / 8, maxY / 2))
+        let br = min(bottomRadius, min((r.width - flare * 2) / 2, maxY - flare))
+        var path = Path()
+        path.move(to: CGPoint(x: r.maxX, y: r.minY + 0.5))
+        path.addQuadCurve(
+            to: CGPoint(x: r.maxX - flare, y: r.minY + flare),
+            control: CGPoint(x: r.maxX - flare, y: r.minY + 0.5)
+        )
+        path.addLine(to: CGPoint(x: r.maxX - flare, y: maxY - br))
+        path.addQuadCurve(
+            to: CGPoint(x: r.maxX - flare - br, y: maxY),
+            control: CGPoint(x: r.maxX - flare, y: maxY)
+        )
+        path.addLine(to: CGPoint(x: r.minX + flare + br, y: maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: r.minX + flare, y: maxY - br),
+            control: CGPoint(x: r.minX + flare, y: maxY)
+        )
+        path.addLine(to: CGPoint(x: r.minX + flare, y: r.minY + flare))
+        path.addQuadCurve(
+            to: CGPoint(x: r.minX, y: r.minY + 0.5),
+            control: CGPoint(x: r.minX + flare, y: r.minY + 0.5)
+        )
         return path
     }
 }

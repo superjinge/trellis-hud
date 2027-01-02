@@ -18,6 +18,9 @@ public final class HUDRuntimeStore {
     public var recentActivities: [ActivityEntry] = []
     public var channels: [ChannelInfo] = []
     public var selectedChannelId: String?
+    public var focusedWorkerId: String?
+    public var focusedThreadId: String?
+    public var isChannelActionRunning: Bool = false
 
     private let provider: HUDDataProvider
     private var sessionRegistry: SessionRegistry = SessionRegistry()
@@ -53,9 +56,33 @@ public final class HUDRuntimeStore {
         activeSessions.filter { $0.status == .working || $0.status.isAttentionRequired }.count
     }
 
+    /// Counts live, non-terminal, non-ghost channel workers actively executing a turn (`mid-turn`).
+    public func liveChannelWorkerCount(projectPath: String? = nil) -> Int {
+        let bucket = projectPath.map { ChannelReader.projectKey(for: $0) }
+        return channels.reduce(0) { acc, ch in
+            if let bucket, ch.scope != .global, ch.projectKey != bucket {
+                return acc
+            }
+            let running = ch.workers.filter { !$0.isTerminal && !$0.isGhostProcess && $0.lifecycle == .running && $0.activity == .midTurn }
+            return acc + running.count
+        }
+    }
+
+    public func ghostChannelWorkerCount(projectPath: String? = nil) -> Int {
+        let bucket = projectPath.map { ChannelReader.projectKey(for: $0) }
+        return channels.reduce(0) { acc, ch in
+            if let bucket, ch.scope != .global, ch.projectKey != bucket {
+                return acc
+            }
+            return acc + ch.ghostWorkers.count
+        }
+    }
+
     public func selectChannel(_ id: String?) {
         guard selectedChannelId != id else { return }
         selectedChannelId = id
+        focusedWorkerId = nil
+        focusedThreadId = nil
     }
 
     public func applyChannels(_ latest: [ChannelInfo], ensureSelection: Bool = false) {
@@ -65,7 +92,25 @@ public final class HUDRuntimeStore {
         if ensureSelection,
            selectedChannelId == nil || !latest.contains(where: { $0.id == selectedChannelId }) {
             selectedChannelId = latest.first?.id
+            focusedWorkerId = nil
+            focusedThreadId = nil
         }
+        if let ch = selectedChannel {
+            if let fid = focusedWorkerId, !ch.workers.contains(where: { $0.workerId == fid }) {
+                focusedWorkerId = nil
+            }
+            if let tid = focusedThreadId, !ch.threads.contains(where: { $0.thread == tid }) {
+                focusedThreadId = nil
+            }
+        }
+    }
+
+    public func loadWorkerLog(channel: ChannelInfo, workerId: String) async -> ChannelWorkerLogSnapshot {
+        let currentProvider = provider
+        let dirPath = channel.dirPath
+        return await Task.detached(priority: .userInitiated) {
+            currentProvider.loadWorkerLog(dirPath, workerId)
+        }.value
     }
 
     public func refreshChannelsOnly() {

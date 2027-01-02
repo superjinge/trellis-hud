@@ -53,11 +53,20 @@ struct HistoryTabView: View {
         }
         .onAppear {
             store.refreshHistoryIfNeeded()
-            ensureValidSelection()
+            if !applyPendingTaskSelection() {
+                ensureValidSelection()
+            }
+        }
+        .onChange(of: store.pendingHistoryTaskSelectionId) { _, _ in
+            _ = applyPendingTaskSelection()
         }
         .onChange(of: store.historyQuery) { _, _ in ensureValidSelection() }
         .onChange(of: platformFilter) { _, _ in ensureValidSelection() }
-        .onChange(of: store.archivedTasks) { _, _ in ensureValidSelection() }
+        .onChange(of: store.archivedTasks) { _, _ in
+            if !applyPendingTaskSelection() {
+                ensureValidSelection()
+            }
+        }
         .onChange(of: store.journals) { _, _ in ensureValidSelection() }
         .onChange(of: store.memorySessions) { _, _ in ensureValidSelection() }
     }
@@ -338,6 +347,13 @@ struct HistoryTabView: View {
 
     private func archivedRow(_ task: TaskSnapshot, l10n: L10n) -> some View {
         let isSelected = selection == .archived(task.id)
+        let shortDate: String = {
+            if let completed = task.record.completedAt, completed.count >= 10 {
+                return String(completed.dropFirst(5))
+            }
+            return task.record.completedAt ?? HUDVisuals.relativeTime(task.mtime, l10n: l10n)
+        }()
+        let docCount = task.artifacts.documentPaths.count
         return Button {
             selection = .archived(task.id)
         } label: {
@@ -356,13 +372,14 @@ struct HistoryTabView: View {
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    Spacer()
-                    if !task.artifacts.documentPaths.isEmpty {
-                        Text("\(task.artifacts.documentPaths.count) docs")
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if docCount > 0 {
+                        Text(docCount == 1 ? "1 doc" : "\(docCount) docs")
                             .font(.system(size: 9, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
-                    Text(task.record.completedAt ?? HUDVisuals.relativeTime(task.mtime, l10n: l10n))
+                    Text(shortDate)
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
@@ -480,7 +497,8 @@ struct HistoryTabView: View {
                 ArchivedTaskPreviewPane(
                     store: store,
                     task: task,
-                    isSidebarCollapsed: $isSidebarCollapsed
+                    isSidebarCollapsed: $isSidebarCollapsed,
+                    defaultToOverview: store.archivedTasks.count > 0 && TaskHierarchy.isUmbrellaParent(task, in: store.allProjectTasks)
                 )
                 .id(task.id)
             } else {
@@ -597,6 +615,24 @@ struct HistoryTabView: View {
         return task.mtime == .distantPast ? l10n.t("Earlier", "更早") : HUDVisuals.yearMonth(task.mtime)
     }
 
+    private func applyPendingTaskSelection() -> Bool {
+        guard let target = store.pendingHistoryTaskSelectionId, !target.isEmpty else {
+            return false
+        }
+        let lower = target.lowercased()
+        let match = store.archivedTasks.first { task in
+            task.id == target
+                || task.dir.lowercased() == lower
+                || (task.dir as NSString).lastPathComponent.lowercased() == lower
+                || task.record.id.lowercased() == lower
+        }
+        guard let match else { return false }
+        sourceFilter = .all
+        selection = .archived(match.id)
+        store.pendingHistoryTaskSelectionId = nil
+        return true
+    }
+
     private func ensureValidSelection() {
         switch selection {
         case .archived(let id) where filteredArchived.contains(where: { $0.id == id }):
@@ -637,12 +673,14 @@ private struct ArchivedTaskPreviewPane: View {
     @State private var loadedContent: String = ""
     @State private var isLoading: Bool = false
 
-    init(store: HUDStore, task: TaskSnapshot, isSidebarCollapsed: Binding<Bool>) {
+    init(store: HUDStore, task: TaskSnapshot, isSidebarCollapsed: Binding<Bool>, defaultToOverview: Bool = false) {
         self.store = store
         self.task = task
         self._isSidebarCollapsed = isSidebarCollapsed
         let docs = orderedTaskDocs(for: task, l10n: store.l10n)
-        if let first = docs.first {
+        if defaultToOverview {
+            self._selectedChoice = State(initialValue: .overview)
+        } else if let first = docs.first {
             self._selectedChoice = State(initialValue: .document(first.path))
         } else {
             self._selectedChoice = State(initialValue: .overview)
@@ -774,9 +812,24 @@ private struct ArchivedTaskPreviewPane: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
+            let childProgress = TaskHierarchy.childrenProgress(for: task, in: store.allProjectTasks)
+            let showChecklistFraction: Bool = {
+                guard task.totalChecklistCount > 0 else { return false }
+                if task.archived, let childProgress, childProgress.total > 0,
+                   childProgress.completed == childProgress.total, task.completedChecklistCount == 0 {
+                    return false
+                }
+                return true
+            }()
             let metaParts: [String] = [
                 task.record.completedAt.flatMap { $0.isEmpty ? nil : $0 },
-                task.totalChecklistCount > 0 ? "\(task.completedChecklistCount)/\(task.totalChecklistCount)" : nil,
+                childProgress.map { l10n.t("\($0.completed)/\($0.total) subtasks", "\($0.completed)/\($0.total) 子任务") },
+                showChecklistFraction
+                    ? l10n.t(
+                        "checklist \(task.completedChecklistCount)/\(task.totalChecklistCount)",
+                        "清单 \(task.completedChecklistCount)/\(task.totalChecklistCount)"
+                    )
+                    : nil,
             ].compactMap { $0 }
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -841,6 +894,120 @@ private struct ArchivedTaskPreviewPane: View {
                 onOpenURL: linkHandler
             )
             .equatable()
+        }
+
+        let parentTask = TaskHierarchy.parentTask(for: task, in: store.allProjectTasks)
+        let children = TaskHierarchy.childTasks(for: task, in: store.allProjectTasks)
+        let linkedChannels = TaskExecutionProjector.linkedChannels(
+            for: task,
+            allTasks: store.allProjectTasks,
+            channels: store.channels
+        )
+
+        if !linkedChannels.isEmpty {
+            WorkbenchCard(title: l10n.t("Linked Channels", "关联协作频道"), systemImage: "bubble.left.and.bubble.right") {
+                FlowLayoutChips(spacing: 6) {
+                    ForEach(linkedChannels) { summary in
+                        Button {
+                            store.openChannelInLiveTab(summary.channel.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: summary.channel.type == .forum ? "rectangle.3.group.bubble" : "bubble.left.and.bubble.right")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(summary.channel.type == .forum ? Color.purple : Color.teal)
+                                Text(summary.channel.title ?? summary.channel.name)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                if summary.channel.type == .forum {
+                                    Text("\(summary.channel.threads.count) \(l10n.t("threads", "讨论"))")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("\(summary.channel.workers.count) \(l10n.t("workers", "Worker"))")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(
+                            isCapsule: true,
+                            baseFill: Color.primary.opacity(0.06)
+                        ))
+                    }
+                }
+            }
+        }
+
+        if parentTask != nil || !children.isEmpty {
+            let progress = TaskHierarchy.childrenProgress(for: task, in: store.allProjectTasks)
+            WorkbenchCard(
+                title: l10n.t("Task Hierarchy", "任务层级"),
+                systemImage: "list.bullet.indent"
+            ) {
+                if let progress {
+                    Text("\(progress.completed)/\(progress.total)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(progress.completed == progress.total ? Color.green : Color.secondary)
+                }
+            } content: {
+                VStack(alignment: .leading, spacing: 5) {
+                    if let parentTask {
+                        Button {
+                            store.openTaskReference(parentTask.dir, projectHint: parentTask.projectPath)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.turn.left.up")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Color.accentColor)
+                                Text(parentTask.record.title.isEmpty ? parentTask.dir : parentTask.record.title)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(cornerRadius: 6, baseFill: Color.accentColor.opacity(0.08)))
+                    }
+
+                    ForEach(children) { child in
+                        Button {
+                            store.openTaskReference(child.dir, projectHint: child.projectPath)
+                        } label: {
+                            HStack(alignment: .center, spacing: 8) {
+                                Image(systemName: child.isDone ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(child.isDone ? HUDVisuals.inkGreen : Color.secondary)
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(child.record.title.isEmpty ? (child.dir as NSString).lastPathComponent : child.record.title)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Text((child.dir as NSString).lastPathComponent)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: 8)
+                                if let branch = child.record.branch, !branch.isEmpty {
+                                    Text(branch)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                        }
+                        .buttonStyle(InteractiveSurfaceButtonStyle(cornerRadius: 6, baseFill: Color.primary.opacity(0.035)))
+                    }
+                }
+            }
         }
         if !task.excerpt.isEmpty {
             WorkbenchCard(title: l10n.t("Summary Excerpt", "摘要"), systemImage: "text.alignleft") {

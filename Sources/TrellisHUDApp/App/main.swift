@@ -2,6 +2,9 @@ import AppKit
 
 @MainActor
 private func launchTrellisHUD() {
+    if HUDSnapshotHarness.runIfRequested() {
+        return
+    }
     guard SingleInstanceGuard.acquirePrimaryOrNotifyExisting() else {
         return
     }

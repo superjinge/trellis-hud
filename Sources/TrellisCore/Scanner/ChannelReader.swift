@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -222,7 +223,7 @@ public enum ChannelReader: Sendable {
                       let content = readBoundedEventsLog(path: eventsFile)
                 else { continue }
 
-                let (info, isEphemeral) = parseChannelEventsWithEphemeralFlag(
+                var (info, isEphemeral) = parseChannelEventsWithEphemeralFlag(
                     jsonlContent: content,
                     name: channelName,
                     scope: scope,
@@ -230,6 +231,13 @@ public enum ChannelReader: Sendable {
                     dirPath: dirPath,
                     maxRecentMessages: maxRecentMessages
                 )
+                if !info.workers.isEmpty {
+                    info.workers = info.workers.map { worker in
+                        var copy = worker
+                        copy.sidecar = readWorkerSidecar(channelDirPath: dirPath, workerId: worker.workerId)
+                        return copy
+                    }
+                }
                 if isEphemeral && !includeEphemeral && info.activeWorkers.isEmpty {
                     continue
                 }
@@ -493,20 +501,28 @@ public enum ChannelReader: Sendable {
         }
 
         // 2. Reduce threads (with rename alias flattening)
-        let threads = reduceThreads(events: events)
+        let (threads, threadAliasMap) = reduceThreadsWithAliases(events: events)
 
         // 3. Reduce workers + O(events) pending inbox counts
         let workers = reduceWorkers(events: events, channelName: name)
 
-        // 4. Collect recent human-visible messages
+        // 4. Collect recent human-visible messages and bounded unified timeline events
         var messages: [ChannelMessage] = []
+        var timeline: [ChannelMessage] = []
         for ev in events {
-            if let msg = toChannelMessage(ev, channelName: name) {
+            if let msg = toChannelMessage(ev, channelName: name, threadAliasMap: threadAliasMap) {
                 messages.append(msg)
+                timeline.append(msg)
+            } else if let lifeEv = toTimelineLifecycleEvent(ev, channelName: name) {
+                timeline.append(lifeEv)
             }
         }
         if maxRecentMessages > 0 && messages.count > maxRecentMessages {
             messages = Array(messages.suffix(maxRecentMessages))
+        }
+        let timelineCap = max(200, maxRecentMessages * 3)
+        if timeline.count > timelineCap {
+            timeline = Array(timeline.suffix(timelineCap))
         }
 
         let info = ChannelInfo(
@@ -524,13 +540,14 @@ public enum ChannelReader: Sendable {
             workers: workers,
             threads: threads,
             recentMessages: messages,
+            timelineEvents: timeline,
             lastSeq: lastSeq,
             updatedAt: updatedAt
         )
         return (info, isEphemeral)
     }
 
-    private static func reduceThreads(events: [RawEvent]) -> [ChannelThread] {
+    private static func reduceThreadsWithAliases(events: [RawEvent]) -> (threads: [ChannelThread], resolveMap: [String: String]) {
         var aliasToCurrent: [String: String] = [:]
         var aliasesByCurrent: [String: Set<String>] = [:]
 
@@ -562,6 +579,11 @@ public enum ChannelReader: Sendable {
                 aliasToCurrent[alias] = targetCurrent
             }
             aliasesByCurrent[targetCurrent] = targetSet
+        }
+
+        var flattenedResolveMap: [String: String] = [:]
+        for key in aliasToCurrent.keys {
+            flattenedResolveMap[key] = resolve(key)
         }
 
         var states: [String: ThreadAccumulator] = [:]
@@ -621,7 +643,7 @@ public enum ChannelReader: Sendable {
             }
         }
 
-        return states.values.map { acc in
+        let threads = states.values.map { acc in
             ChannelThread(
                 thread: acc.thread,
                 title: acc.title,
@@ -640,6 +662,7 @@ public enum ChannelReader: Sendable {
         }.sorted { lhs, rhs in
             (lhs.updatedAt ?? .distantPast) > (rhs.updatedAt ?? .distantPast)
         }
+        return (threads, flattenedResolveMap)
     }
 
     private static func reduceWorkers(events: [RawEvent], channelName: String) -> [ChannelWorkerState] {
@@ -691,11 +714,20 @@ public enum ChannelReader: Sendable {
                 acc.state.signal = nil
                 acc.state.reason = nil
                 acc.state.lastError = nil
+                acc.state.latestProgressSummary = nil
+                acc.state.latestProgressAt = nil
+                acc.state.supervisorWarning = nil
                 acc.state.spawnedAt = ev.tsDate
                 acc.state.idleSince = ev.tsDate
                 acc.state.startedBy = ev.by
+                acc.state.pid = intValue(ev.dict["pid"])
+                acc.state.injectedFiles = (ev.dict["files"] as? [String]) ?? []
+                acc.state.injectedManifests = (ev.dict["manifests"] as? [String]) ?? []
                 if existedBefore {
                     acc.consumedInputSeq = max(0, ev.seq - 1)
+                    acc.state.completedTurnCount = 0
+                    acc.state.lastTurnOutcome = nil
+                    acc.state.lastTurnDurationMs = nil
                 }
                 if let provider = ev.dict["provider"] as? String { acc.state.provider = provider }
                 if let agent = ev.dict["agent"] as? String { acc.state.agent = agent }
@@ -704,11 +736,19 @@ public enum ChannelReader: Sendable {
                 {
                     acc.state.inboxPolicy = policy
                 }
+            case "progress":
+                if let summary = summarizeProgressDetail(ev.dict["detail"] as? [String: Any]) {
+                    acc.state.latestProgressSummary = summary
+                    acc.state.latestProgressAt = ev.tsDate
+                }
+            case "supervisor_warning":
+                acc.state.supervisorWarning = formatSupervisorWarning(ev.dict)
             case "turn_started":
                 acc.state.activity = .midTurn
                 acc.state.activeTurnId = ev.dict["turnId"] as? String
                 acc.state.activeTurnStartedAt = ev.tsDate
                 acc.state.idleSince = nil
+                acc.state.supervisorWarning = nil
                 if let inputSeq = intValue(ev.dict["inputSeq"]), inputSeq > acc.consumedInputSeq {
                     acc.consumedInputSeq = inputSeq
                 }
@@ -718,6 +758,13 @@ public enum ChannelReader: Sendable {
                 acc.state.activeTurnId = nil
                 acc.state.activeTurnStartedAt = nil
                 acc.state.idleSince = ev.tsDate
+                acc.state.completedTurnCount += 1
+                if let outcome = ev.dict["outcome"] as? String, !outcome.isEmpty {
+                    acc.state.lastTurnOutcome = outcome
+                }
+                if let dur = intValue(ev.dict["duration_ms"]) {
+                    acc.state.lastTurnDurationMs = dur
+                }
             case "interrupted":
                 if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
                 let outcome = ev.dict["outcome"] as? String
@@ -729,7 +776,11 @@ public enum ChannelReader: Sendable {
                 acc.state.activeTurnId = nil
                 acc.state.activeTurnStartedAt = nil
                 acc.state.idleSince = ev.tsDate
+                acc.state.lastTurnOutcome = outcome ?? "interrupted"
             case "done":
+                if let dur = intValue(ev.dict["duration_ms"]) {
+                    acc.state.lastTurnDurationMs = dur
+                }
                 if (ev.dict["synthesized"] as? Bool) == true {
                     acc.state.activity = .idle
                     acc.state.activeTurnId = nil
@@ -737,14 +788,19 @@ public enum ChannelReader: Sendable {
                     acc.state.lifecycle = .done
                     acc.state.exitCode = intValue(ev.dict["exit_code"]) ?? acc.state.exitCode
                     acc.state.idleSince = nil
+                    acc.state.lastTurnOutcome = "done"
                 } else {
                     if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
                     acc.state.activity = .idle
                     acc.state.activeTurnId = nil
                     acc.state.activeTurnStartedAt = nil
                     acc.state.idleSince = ev.tsDate
+                    acc.state.lastTurnOutcome = "done"
                 }
             case "error":
+                if let dur = intValue(ev.dict["duration_ms"]) {
+                    acc.state.lastTurnDurationMs = dur
+                }
                 if (ev.dict["synthesized"] as? Bool) == true || ev.by.hasPrefix("supervisor:") {
                     acc.state.activity = .idle
                     acc.state.activeTurnId = nil
@@ -754,6 +810,7 @@ public enum ChannelReader: Sendable {
                     acc.state.exitCode = intValue(ev.dict["exit_code"]) ?? acc.state.exitCode
                     acc.state.signal = (ev.dict["exit_signal"] as? String) ?? acc.state.signal
                     acc.state.idleSince = nil
+                    acc.state.lastTurnOutcome = "error"
                 } else {
                     if isStaleTurnEvent(ev, activeTurnId: acc.state.activeTurnId) { break }
                     acc.state.activity = .idle
@@ -761,6 +818,7 @@ public enum ChannelReader: Sendable {
                     acc.state.activeTurnStartedAt = nil
                     if let msg = ev.dict["message"] as? String { acc.state.lastError = msg }
                     acc.state.idleSince = ev.tsDate
+                    acc.state.lastTurnOutcome = "error"
                 }
             case "killed":
                 let reason = ev.dict["reason"] as? String
@@ -855,7 +913,7 @@ public enum ChannelReader: Sendable {
         case "spawned":
             guard let id = ev.dict["as"] as? String, !id.isEmpty else { return nil }
             return (id, true)
-        case "turn_started", "turn_finished", "interrupt_requested", "interrupted":
+        case "turn_started", "turn_finished", "interrupt_requested", "interrupted", "progress", "supervisor_warning":
             guard let id = ev.dict["worker"] as? String, !id.isEmpty else { return nil }
             return (id, false)
         case "killed":
@@ -879,11 +937,17 @@ public enum ChannelReader: Sendable {
         }
     }
 
-    private static func toChannelMessage(_ ev: RawEvent, channelName: String) -> ChannelMessage? {
+    private static func toChannelMessage(
+        _ ev: RawEvent,
+        channelName: String,
+        threadAliasMap: [String: String]
+    ) -> ChannelMessage? {
         let ts = ev.tsDate ?? Date()
         switch ev.kind {
         case "message":
             let text = (ev.dict["text"] as? String) ?? ""
+            let rawThread = ev.dict["thread"] as? String
+            let resolvedThread = rawThread.map { threadAliasMap[$0] ?? $0 }
             return ChannelMessage(
                 channelName: channelName,
                 seq: ev.seq,
@@ -892,15 +956,34 @@ public enum ChannelReader: Sendable {
                 by: ev.by,
                 to: ev.to,
                 text: text,
-                thread: ev.dict["thread"] as? String,
-                origin: ev.origin
+                thread: resolvedThread,
+                origin: ev.origin,
+                durationMs: intValue(ev.dict["duration_ms"])
             )
         case "thread":
-            let text = (ev.dict["text"] as? String)
+            let action = ev.dict["action"] as? String
+            let status = ev.dict["status"] as? String
+            let rawThread = ev.dict["thread"] as? String
+            let resolvedThread = rawThread.map { threadAliasMap[$0] ?? $0 }
+            let explicitText = (ev.dict["text"] as? String)
                 ?? (ev.dict["summary"] as? String)
                 ?? (ev.dict["title"] as? String)
-                ?? ""
-            guard !text.isEmpty else { return nil }
+            let text: String
+            if let explicitText, !explicitText.isEmpty {
+                text = explicitText
+            } else if action == "status", let status, !status.isEmpty {
+                text = "Status changed to \(status)"
+            } else if action == "rename", let next = ev.dict["newThread"] as? String, !next.isEmpty {
+                text = "Renamed thread to \(next)"
+            } else if action == "labels", let labels = ev.dict["labels"] as? [String] {
+                text = labels.isEmpty ? "Cleared labels" : "Labels: \(labels.joined(separator: ", "))"
+            } else if action == "assignees", let assignees = ev.dict["assignees"] as? [String] {
+                text = assignees.isEmpty ? "Cleared assignees" : "Assignees: \(assignees.joined(separator: ", "))"
+            } else if action == "processed" {
+                text = "Marked processed"
+            } else {
+                return nil
+            }
             return ChannelMessage(
                 channelName: channelName,
                 seq: ev.seq,
@@ -909,11 +992,15 @@ public enum ChannelReader: Sendable {
                 by: ev.by,
                 to: ev.to,
                 text: text,
-                thread: ev.dict["thread"] as? String,
-                origin: ev.origin
+                thread: resolvedThread,
+                origin: ev.origin,
+                threadAction: action,
+                threadStatus: status
             )
         case "error", "supervisor_warning":
-            let text = (ev.dict["message"] as? String) ?? (ev.dict["reason"] as? String) ?? ev.kind
+            let text = ev.kind == "supervisor_warning"
+                ? formatSupervisorWarning(ev.dict)
+                : ((ev.dict["message"] as? String) ?? (ev.dict["reason"] as? String) ?? ev.kind)
             return ChannelMessage(
                 channelName: channelName,
                 seq: ev.seq,
@@ -923,11 +1010,522 @@ public enum ChannelReader: Sendable {
                 to: ev.to,
                 text: text,
                 thread: nil,
-                origin: ev.origin
+                origin: ev.origin,
+                workerId: (ev.dict["worker"] as? String) ?? (ev.by.hasPrefix("supervisor:") ? String(ev.by.dropFirst("supervisor:".count)) : nil),
+                durationMs: intValue(ev.dict["duration_ms"])
+            )
+        case "undeliverable":
+            let target = (ev.dict["targetWorker"] as? String) ?? "unknown"
+            let reason = (ev.dict["reason"] as? String) ?? "undeliverable"
+            let msgSeq = intValue(ev.dict["messageSeq"])
+            let seqNote = msgSeq.map { " (#\($0))" } ?? ""
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: [target],
+                text: "Undeliverable message\(seqNote) to \(target): \(reason)",
+                thread: nil,
+                origin: ev.origin,
+                workerId: target
             )
         default:
             return nil
         }
+    }
+
+    private static func toTimelineLifecycleEvent(_ ev: RawEvent, channelName: String) -> ChannelMessage? {
+        let ts = ev.tsDate ?? Date()
+        switch ev.kind {
+        case "spawned":
+            let worker = (ev.dict["as"] as? String) ?? ev.by
+            let provider = (ev.dict["provider"] as? String) ?? "agent"
+            let agent = ev.dict["agent"] as? String
+            let pid = intValue(ev.dict["pid"])
+            let fileCount = (ev.dict["files"] as? [String])?.count ?? 0
+            var parts = ["\(worker) spawned (\(provider)"]
+            if let agent, !agent.isEmpty { parts[0] += " · \(agent)" }
+            parts[0] += ")"
+            if let pid { parts.append("pid \(pid)") }
+            if fileCount > 0 { parts.append("\(fileCount) files") }
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: [worker],
+                text: parts.joined(separator: " · "),
+                origin: ev.origin,
+                workerId: worker
+            )
+        case "turn_started":
+            let worker = (ev.dict["worker"] as? String) ?? ev.by
+            let inputSeq = intValue(ev.dict["inputSeq"])
+            let detail = inputSeq.map { "input #\($0)" }
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: ev.to,
+                text: "Turn started\(detail.map { " (\($0))" } ?? "")",
+                origin: ev.origin,
+                workerId: worker,
+                turnId: ev.dict["turnId"] as? String,
+                detailSummary: detail
+            )
+        case "turn_finished":
+            let worker = (ev.dict["worker"] as? String) ?? ev.by
+            let outcome = (ev.dict["outcome"] as? String) ?? "done"
+            let dur = intValue(ev.dict["duration_ms"])
+            let durNote = dur.map { " · \(formatDurationMs($0))" } ?? ""
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: ev.to,
+                text: "Turn finished (\(outcome))\(durNote)",
+                origin: ev.origin,
+                workerId: worker,
+                turnId: ev.dict["turnId"] as? String,
+                outcome: outcome,
+                durationMs: dur
+            )
+        case "done":
+            let worker = (ev.dict["worker"] as? String) ?? (ev.dict["as"] as? String) ?? ev.by
+            let dur = intValue(ev.dict["duration_ms"])
+            let durNote = dur.map { " · \(formatDurationMs($0))" } ?? ""
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: ev.to,
+                text: "Done\(durNote)",
+                origin: ev.origin,
+                workerId: worker,
+                outcome: "done",
+                durationMs: dur
+            )
+        case "killed":
+            let worker = (ev.dict["worker"] as? String) ?? (ev.dict["as"] as? String) ?? ev.by
+            let reason = (ev.dict["reason"] as? String) ?? "killed"
+            let signal = ev.dict["signal"] as? String
+            let sigNote = signal.map { " (\($0))" } ?? ""
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: [worker],
+                text: "Killed \(worker): \(reason)\(sigNote)",
+                origin: ev.origin,
+                workerId: worker,
+                outcome: reason
+            )
+        case "interrupt_requested":
+            let worker = (ev.dict["worker"] as? String) ?? ev.by
+            let msg = (ev.dict["message"] as? String) ?? "Interrupt requested"
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: [worker],
+                text: msg,
+                origin: ev.origin,
+                workerId: worker,
+                turnId: ev.dict["turnId"] as? String
+            )
+        case "interrupted":
+            let worker = (ev.dict["worker"] as? String) ?? ev.by
+            let outcome = (ev.dict["outcome"] as? String) ?? "interrupted"
+            let msg = (ev.dict["message"] as? String) ?? "Interrupted (\(outcome))"
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: ev.to,
+                text: msg,
+                origin: ev.origin,
+                workerId: worker,
+                turnId: ev.dict["turnId"] as? String,
+                outcome: outcome
+            )
+        case "progress":
+            guard let summary = summarizeProgressDetail(ev.dict["detail"] as? [String: Any]) else {
+                return nil
+            }
+            let worker = (ev.dict["worker"] as? String) ?? ev.by
+            return ChannelMessage(
+                channelName: channelName,
+                seq: ev.seq,
+                timestamp: ts,
+                kind: ev.kind,
+                by: ev.by,
+                to: ev.to,
+                text: summary,
+                origin: ev.origin,
+                workerId: worker,
+                detailSummary: summary
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func summarizeProgressDetail(_ detail: [String: Any]?) -> String? {
+        guard let detail, !detail.isEmpty else { return nil }
+        var parts: [String] = []
+        for key in ["tool_name", "tool", "cmd", "status", "action"] {
+            if let value = detail[key] {
+                let raw = String(describing: value).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty {
+                    let clipped = raw.count > 64 ? String(raw.prefix(63)) + "…" : raw
+                    parts.append(key == "status" || key == "action" ? clipped : "\(key)=\(clipped)")
+                }
+            }
+        }
+        if let delta = detail["text_delta"] as? String {
+            let oneLine = delta.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !oneLine.isEmpty {
+                let clipped = oneLine.count > 56 ? String(oneLine.prefix(55)) + "…" : oneLine
+                parts.append(clipped)
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func formatSupervisorWarning(_ dict: [String: Any]) -> String {
+        let reason = (dict["reason"] as? String) ?? "warning"
+        if reason == "approaching_timeout", let rem = intValue(dict["remaining_ms"]) {
+            let remSec = max(1, (rem + 500) / 1000)
+            if let total = intValue(dict["timeout_ms"]) {
+                return "Approaching timeout (\(remSec)s left / \(max(1, (total + 500) / 1000))s)"
+            }
+            return "Approaching timeout (\(remSec)s left)"
+        }
+        return (dict["message"] as? String) ?? reason
+    }
+
+    private static func formatDurationMs(_ ms: Int) -> String {
+        if ms < 1000 { return "\(ms)ms" }
+        let totalSec = Double(ms) / 1000.0
+        if totalSec < 60 { return String(format: "%.1fs", totalSec) }
+        let mins = Int(totalSec) / 60
+        let secs = Int(totalSec) % 60
+        return String(format: "%dm%02ds", mins, secs)
+    }
+
+    // MARK: - Worker Sidecars & Log Forensics
+
+    private static func isSafeWorkerId(_ workerId: String) -> Bool {
+        let trimmed = workerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed == workerId,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              !trimmed.contains("\0"),
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r"),
+              trimmed != "."
+        else { return false }
+        return true
+    }
+
+    private static func jailedSidecarURL(baseURL: URL, basePrefix: String, fileName: String) -> URL? {
+        let candidate = baseURL.appendingPathComponent(fileName)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        guard candidate.path.hasPrefix(basePrefix) else { return nil }
+        return candidate
+    }
+
+    private static func isProcessAlive(_ pid: Int) -> Bool {
+        guard pid > 0, pid <= Int(Int32.max) else { return false }
+        if Darwin.kill(pid_t(pid), 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    private static func readSmallTextFile(_ path: String) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              size <= 4096,
+              let text = try? String(contentsOfFile: path, encoding: .utf8)
+        else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func readWorkerSidecar(channelDirPath: String, workerId: String) -> ChannelWorkerSidecarInfo? {
+        guard isSafeWorkerId(workerId) else { return nil }
+        let fm = FileManager.default
+        let baseURL = URL(fileURLWithPath: channelDirPath, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let basePrefix = baseURL.path.hasSuffix("/") ? baseURL.path : baseURL.path + "/"
+        func jailedPath(_ suffix: String) -> String? {
+            jailedSidecarURL(baseURL: baseURL, basePrefix: basePrefix, fileName: "\(workerId).\(suffix)")?.path
+        }
+
+        let supPid = jailedPath("pid").flatMap(readSmallTextFile).flatMap(Int.init)
+        let workerPid = jailedPath("worker-pid").flatMap(readSmallTextFile).flatMap(Int.init)
+        let inboxCursor = jailedPath("inbox-cursor").flatMap(readSmallTextFile).flatMap(Int.init)
+        let sessionId = jailedPath("session-id").flatMap(readSmallTextFile)
+        let threadId = jailedPath("thread-id").flatMap(readSmallTextFile)
+
+        var logPath: String?
+        var logByteSize: UInt64?
+        if let logFilePath = jailedPath("log"), fm.fileExists(atPath: logFilePath) {
+            logPath = logFilePath
+            if let attrs = try? fm.attributesOfItem(atPath: logFilePath),
+               let sz = (attrs[.size] as? NSNumber)?.uint64Value {
+                logByteSize = sz
+            }
+        }
+
+        if supPid == nil && workerPid == nil && inboxCursor == nil && sessionId == nil && threadId == nil && logPath == nil {
+            return nil
+        }
+
+        return ChannelWorkerSidecarInfo(
+            supervisorPid: supPid,
+            supervisorAlive: supPid.map(isProcessAlive),
+            workerPid: workerPid,
+            workerAlive: workerPid.map(isProcessAlive),
+            inboxCursor: inboxCursor,
+            sessionId: sessionId,
+            threadId: threadId,
+            logPath: logPath,
+            logByteSize: logByteSize
+        )
+    }
+
+    /// Reads a UTF-8 safe tail of `<channelDirPath>/<workerId>.log` and parses supervisor lines,
+    /// Claude `stream-json` events, Codex JSON lines, and plain stderr into structured entries.
+    public static func loadWorkerLogTail(
+        channelDirPath: String,
+        workerId: String,
+        maxBytes: Int = 48 * 1024,
+        maxEntries: Int = 60
+    ) -> ChannelWorkerLogSnapshot {
+        guard isSafeWorkerId(workerId) else {
+            return ChannelWorkerLogSnapshot()
+        }
+        let fm = FileManager.default
+        let baseURL = URL(fileURLWithPath: channelDirPath, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let basePrefix = baseURL.path.hasSuffix("/") ? baseURL.path : baseURL.path + "/"
+        guard let candidateURL = jailedSidecarURL(baseURL: baseURL, basePrefix: basePrefix, fileName: "\(workerId).log"),
+              fm.fileExists(atPath: candidateURL.path),
+              let attrs = try? fm.attributesOfItem(atPath: candidateURL.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.uint64Value
+        else {
+            return ChannelWorkerLogSnapshot()
+        }
+
+        let boundedMax = max(1024, maxBytes)
+        let truncated = fileSize > UInt64(boundedMax)
+        let rawData: Data
+        if truncated, let handle = FileHandle(forReadingAtPath: candidateURL.path) {
+            defer { try? handle.close() }
+            let startOffset = fileSize - UInt64(boundedMax)
+            do {
+                try handle.seek(toOffset: startOffset)
+                rawData = (try handle.readToEnd()) ?? Data()
+            } catch {
+                return ChannelWorkerLogSnapshot(byteSize: fileSize, truncated: true)
+            }
+        } else {
+            rawData = (try? Data(contentsOf: candidateURL)) ?? Data()
+        }
+
+        // Advance past any partial leading UTF-8 continuation bytes & torn first line when truncated.
+        var slice = rawData
+        if truncated {
+            var idx = slice.startIndex
+            while idx < slice.endIndex && (slice[idx] & 0xC0) == 0x80 {
+                idx = slice.index(after: idx)
+            }
+            if let firstNL = slice[idx...].firstIndex(of: 0x0A) {
+                slice = Data(slice[slice.index(after: firstNL)...])
+            } else {
+                slice = Data(slice[idx...])
+            }
+        }
+        let rawTail = String(decoding: slice, as: UTF8.self)
+        let rawLines = rawTail.components(separatedBy: .newlines)
+
+        var rawEntries: [ChannelWorkerLogEntry] = []
+        for (idx, line) in rawLines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let entry = parseWorkerLogLine(trimmed, index: idx) {
+                rawEntries.append(entry)
+            }
+        }
+        var entries: [ChannelWorkerLogEntry] = []
+        var pendingHook: (entry: ChannelWorkerLogEntry, count: Int)?
+        func flushPendingHook() {
+            guard let pending = pendingHook else { return }
+            if pending.count > 1 {
+                entries.append(ChannelWorkerLogEntry(
+                    id: pending.entry.id,
+                    kind: pending.entry.kind,
+                    summary: "\(pending.entry.summary) ×\(pending.count)",
+                    detail: pending.entry.detail,
+                    isError: pending.entry.isError
+                ))
+            } else {
+                entries.append(pending.entry)
+            }
+            pendingHook = nil
+        }
+        for entry in rawEntries {
+            if entry.kind == "hook" {
+                if let pending = pendingHook,
+                   pending.entry.summary == entry.summary,
+                   pending.entry.isError == entry.isError {
+                    pendingHook = (pending.entry, pending.count + 1)
+                } else {
+                    flushPendingHook()
+                    pendingHook = (entry, 1)
+                }
+            } else {
+                flushPendingHook()
+                entries.append(entry)
+            }
+        }
+        flushPendingHook()
+        if maxEntries > 0 && entries.count > maxEntries {
+            entries = Array(entries.suffix(maxEntries))
+        }
+
+        return ChannelWorkerLogSnapshot(
+            entries: entries,
+            rawTail: rawTail,
+            byteSize: fileSize,
+            truncated: truncated
+        )
+    }
+
+    private static func parseWorkerLogLine(_ trimmed: String, index: Int) -> ChannelWorkerLogEntry? {
+        if trimmed.hasPrefix("[supervisor]") {
+            let body = String(trimmed.dropFirst("[supervisor]".count)).trimmingCharacters(in: .whitespaces)
+            let isErr = body.lowercased().contains("error") || body.lowercased().contains("killed") || body.lowercased().contains("failed")
+            return ChannelWorkerLogEntry(
+                id: "sup-\(index)",
+                kind: "supervisor",
+                summary: body,
+                isError: isErr
+            )
+        }
+
+        if trimmed.hasPrefix("{"),
+           let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let type = obj["type"] as? String {
+            switch type {
+            case "system":
+                let subtype = (obj["subtype"] as? String) ?? "system"
+                if subtype == "hook_started" { return nil }
+                if subtype == "hook_response" {
+                    let exitCode = intValue(obj["exit_code"]) ?? 0
+                    let name = (obj["hook_name"] as? String) ?? "hook"
+                    return ChannelWorkerLogEntry(
+                        id: "sys-\(index)",
+                        kind: "hook",
+                        summary: "\(name) (\(obj["outcome"] as? String ?? "done"), exit \(exitCode))",
+                        detail: (obj["stderr"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                        isError: exitCode != 0
+                    )
+                }
+                if subtype == "init" {
+                    let model = (obj["model"] as? String) ?? ""
+                    let cwd = (obj["cwd"] as? String) ?? ""
+                    let summary = ["init", model, cwd].filter { !$0.isEmpty }.joined(separator: " · ")
+                    return ChannelWorkerLogEntry(id: "init-\(index)", kind: "init", summary: summary)
+                }
+                return ChannelWorkerLogEntry(id: "sys-\(index)", kind: subtype, summary: subtype)
+
+            case "assistant":
+                let isErr = (obj["error"] != nil) || (obj["is_api_error_message"] as? Bool == true)
+                let msg = obj["message"] as? [String: Any]
+                let contents = (msg?["content"] as? [[String: Any]]) ?? []
+                var parts: [String] = []
+                for block in contents {
+                    if let t = block["type"] as? String {
+                        if t == "text", let text = block["text"] as? String, !text.isEmpty {
+                            parts.append(text)
+                        } else if t == "tool_use", let name = block["name"] as? String {
+                            parts.append("tool: \(name)")
+                        }
+                    }
+                }
+                let summary = parts.joined(separator: " · ")
+                guard !summary.isEmpty else { return nil }
+                let clipped = summary.count > 220 ? String(summary.prefix(219)) + "…" : summary
+                return ChannelWorkerLogEntry(
+                    id: "ast-\(index)",
+                    kind: isErr ? "error" : "assistant",
+                    summary: clipped,
+                    detail: summary.count > 220 ? summary : nil,
+                    isError: isErr
+                )
+
+            case "result":
+                let isErr = (obj["is_error"] as? Bool) == true
+                let dur = intValue(obj["duration_ms"]).map(formatDurationMs)
+                let status = (obj["api_error_status"]).map { "HTTP \($0)" }
+                let resultText = (obj["result"] as? String) ?? ""
+                let meta = [isErr ? "error" : "ok", status, dur].compactMap { $0 }.joined(separator: " · ")
+                let summary = resultText.isEmpty ? "result: \(meta)" : "[\(meta)] \(resultText)"
+                let clipped = summary.count > 220 ? String(summary.prefix(219)) + "…" : summary
+                return ChannelWorkerLogEntry(
+                    id: "res-\(index)",
+                    kind: isErr ? "error" : "result",
+                    summary: clipped,
+                    detail: summary.count > 220 ? summary : nil,
+                    isError: isErr
+                )
+
+            default:
+                let msg = (obj["message"] as? String) ?? (obj["text"] as? String) ?? ""
+                let isErr = type.contains("error") || type.contains("fail")
+                return ChannelWorkerLogEntry(
+                    id: "ev-\(index)",
+                    kind: type,
+                    summary: msg.isEmpty ? type : msg,
+                    isError: isErr
+                )
+            }
+        }
+
+        let lower = trimmed.lowercased()
+        let isErr = lower.contains("error") || lower.contains("failed") || lower.contains("fatal")
+        let clipped = trimmed.count > 220 ? String(trimmed.prefix(219)) + "…" : trimmed
+        return ChannelWorkerLogEntry(
+            id: "raw-\(index)",
+            kind: isErr ? "stderr" : "line",
+            summary: clipped,
+            detail: trimmed.count > 220 ? trimmed : nil,
+            isError: isErr
+        )
     }
 
     private static func parseToTargets(_ raw: Any?) -> [String] {

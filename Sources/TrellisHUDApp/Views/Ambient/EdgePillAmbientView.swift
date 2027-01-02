@@ -42,7 +42,7 @@ public struct EdgePillAmbientView: View {
                 .foregroundStyle(.black)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(statusColor))
+                .background(Capsule(style: .circular).fill(statusColor))
             } else if store.activeAgentCount > 0 {
                 HStack(spacing: 2.5) {
                     Image(systemName: "bolt.fill")
@@ -50,26 +50,28 @@ public struct EdgePillAmbientView: View {
                         .foregroundStyle(statusColor)
                     Text("\(store.activeAgentCount)")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(.primary.opacity(0.85))
                 }
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                .background(Capsule(style: .circular).fill(Color.primary.opacity(0.08)))
             }
         }
         .padding(.horizontal, 12)
         .frame(width: ScreenGeometry.edgePillSize.width, height: ScreenGeometry.edgePillSize.height)
         .background(
-            Capsule()
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.95))
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(borderColor, lineWidth: store.globalStatus.isAttentionRequired ? 1.15 : 0.75)
+            ZStack {
+                Capsule(style: .circular)
+                    .fill(borderColor)
+                Capsule(style: .circular)
+                    .inset(by: store.globalStatus.isAttentionRequired ? 1.1 : 0.75)
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+            }
         )
         .shadow(color: .black.opacity(0.16), radius: 5, x: 0, y: 2)
         .padding(ScreenGeometry.pillShadowPadding)
-        .contentShape(Capsule())
+        .contentShape(Capsule(style: .circular))
         .contextMenu {
             Button(loc.t("Open Workbench (⌘⌥T)", "打开工作台 (⌘⌥T)")) {
                 store.expand()

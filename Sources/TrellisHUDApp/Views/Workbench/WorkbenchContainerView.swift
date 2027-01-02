@@ -3,9 +3,13 @@ import TrellisCore
 
 public struct WorkbenchContainerView: View {
     let store: HUDStore
+    var initialShowLogDrawer: Bool = false
+    var initialLogSnapshot: ChannelWorkerLogSnapshot? = nil
 
-    public init(store: HUDStore) {
+    public init(store: HUDStore, initialShowLogDrawer: Bool = false, initialLogSnapshot: ChannelWorkerLogSnapshot? = nil) {
         self.store = store
+        self.initialShowLogDrawer = initialShowLogDrawer
+        self.initialLogSnapshot = initialLogSnapshot
     }
 
     public var body: some View {
@@ -18,7 +22,7 @@ public struct WorkbenchContainerView: View {
             Divider().opacity(0.55)
 
             ZStack(alignment: .bottom) {
-                WorkbenchTabContentView(store: store)
+                WorkbenchTabContentView(store: store, initialShowLogDrawer: initialShowLogDrawer, initialLogSnapshot: initialLogSnapshot)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 WorkbenchToastOverlay(store: store)
@@ -111,9 +115,6 @@ private struct WorkbenchTopBarView: View {
                 Text(store.selectedProject?.name ?? l10n.t("No Project", "未选项目"))
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
@@ -223,9 +224,6 @@ private struct WorkbenchTopBarView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4.5)
@@ -251,7 +249,7 @@ private struct WorkbenchTopBarView: View {
             .padding(.vertical, 4.5)
         }
         .buttonStyle(InteractiveSurfaceButtonStyle(cornerRadius: 6, baseFill: Color.primary.opacity(0.07)))
-        .help(l10n.t("Switch Notch ↔ Edge Pill (⌘⌥M)", "切换刘海 ↔ 吸边胶囊 (⌘⌥M)"))
+        .help(l10n.t("Switch Ambient Mode: Top Bar ↔ Edge Pill (⌘⌥M)", "切换环境模式：顶栏 ↔ 吸边胶囊 (⌘⌥M)"))
     }
 
     private func refreshButton(l10n: L10n) -> some View {
@@ -326,17 +324,35 @@ private struct WorkbenchTabBarView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: tab.systemImage)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
-                        Text(l10n.tabTitle(tab))
-                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        StableWeightLabel(
+                            text: l10n.tabTitle(tab),
+                            fontSize: 11.5,
+                            isSelected: isSelected
+                        )
 
-                        if tab == .live && store.attentionCount > 0 {
-                            Text("\(store.attentionCount)")
-                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                        if tab == .live {
+                            if store.attentionCount > 0 {
+                                Text("\(store.attentionCount)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.black.opacity(0.9))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color(red: 1.0, green: 0.72, blue: 0.22), in: Capsule(style: .circular))
+                            } else if store.activeChannelWorkerCount > 0 {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.system(size: 7.5, weight: .bold))
+                                    Text("\(store.activeChannelWorkerCount)")
+                                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+                                }
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
+                                .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1)
-                                .background(Color.orange, in: Capsule())
+                                .background(Color(red: 0.06, green: 0.46, blue: 0.43), in: Capsule(style: .circular))
+                            }
                         }
                     }
                     .foregroundStyle(isSelected ? Color.primary : Color.secondary)
@@ -360,13 +376,15 @@ private struct WorkbenchTabBarView: View {
 
 private struct WorkbenchTabContentView: View {
     let store: HUDStore
+    var initialShowLogDrawer: Bool = false
+    var initialLogSnapshot: ChannelWorkerLogSnapshot? = nil
 
     var body: some View {
         switch store.selectedTab {
         case .flow:
             FlowTabView(store: store)
         case .live:
-            LiveChannelTabView(store: store)
+            LiveChannelTabView(store: store, initialShowLogDrawer: initialShowLogDrawer, initialLogSnapshot: initialLogSnapshot)
         case .docsSpecs:
             DocsSpecTabView(store: store)
         case .history:

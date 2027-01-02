@@ -537,32 +537,252 @@ public struct TaskActionRunner: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    // MARK: - Channel Worker Actions
+    // MARK: - Channel Worker & Messaging Actions (Exact Trellis CLI Parity)
 
-    public func interruptWorker(projectPath: String, channel: String, worker: String) async -> ActionResult {
+    public static func buildChannelInterruptArgs(
+        channel: String,
+        scope: ChannelScope,
+        worker: String,
+        asSender: String,
+        textFilePath: String
+    ) -> [String] {
+        var args = ["channel", "interrupt", channel, "--as", asSender, "--to", worker]
+        if scope == .global {
+            args.append(contentsOf: ["--scope", "global"])
+        }
+        args.append(contentsOf: ["--text-file", textFilePath])
+        return args
+    }
+
+    public static func buildChannelKillArgs(
+        channel: String,
+        scope: ChannelScope,
+        worker: String,
+        force: Bool
+    ) -> [String] {
+        var args = ["channel", "kill", channel, "--as", worker]
+        if scope == .global {
+            args.append(contentsOf: ["--scope", "global"])
+        }
+        if force {
+            args.append("--force")
+        }
+        return args
+    }
+
+    public static func buildChannelSendArgs(
+        channel: String,
+        scope: ChannelScope,
+        asSender: String,
+        toWorkers: [String],
+        textFilePath: String
+    ) -> [String] {
+        var args = ["channel", "send", channel, "--as", asSender]
+        let recipients = toWorkers
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !recipients.isEmpty {
+            args.append(contentsOf: ["--to", recipients.joined(separator: ",")])
+        }
+        if scope == .global {
+            args.append(contentsOf: ["--scope", "global"])
+        }
+        args.append(contentsOf: ["--text-file", textFilePath])
+        return args
+    }
+
+    public static func buildChannelPostArgs(
+        channel: String,
+        scope: ChannelScope,
+        asSender: String,
+        thread: String,
+        action: String,
+        status: String? = nil,
+        summary: String? = nil,
+        textFilePath: String? = nil
+    ) -> [String] {
+        var args = ["channel", "post", channel, action, "--as", asSender, "--thread", thread]
+        if scope == .global {
+            args.append(contentsOf: ["--scope", "global"])
+        }
+        if let status = status?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+            args.append(contentsOf: ["--status", status])
+        }
+        if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            args.append(contentsOf: ["--summary", summary])
+        }
+        if let textFilePath, !textFilePath.isEmpty {
+            args.append(contentsOf: ["--text-file", textFilePath])
+        }
+        return args
+    }
+
+    private static func writeSecureTempTextFile(_ text: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trellis-hud-msg-\(UUID().uuidString).txt")
+        let data = Data(text.utf8)
+        let ok = FileManager.default.createFile(
+            atPath: url.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        )
+        guard ok else {
+            throw NSError(domain: "TaskActionRunner", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to write temporary message file",
+            ])
+        }
+        return url
+    }
+
+    public func interruptWorker(
+        projectPath: String,
+        channel: String,
+        scope: ChannelScope = .project,
+        worker: String,
+        asSender: String = "hud",
+        message: String = "Pause current turn and await updated instructions."
+    ) async -> ActionResult {
         guard let trellis = Self.resolveTrellisCLI() else {
             return ActionResult(success: false, action: .interruptWorker, exitCode: 127, message: "trellis CLI not found in PATH")
         }
+        let body = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else {
+            return ActionResult(success: false, action: .interruptWorker, exitCode: 2, message: "Interrupt message cannot be empty")
+        }
+        let tmpFile: URL
+        do {
+            tmpFile = try Self.writeSecureTempTextFile(body)
+        } catch {
+            return ActionResult(success: false, action: .interruptWorker, exitCode: 1, message: error.localizedDescription)
+        }
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
         let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        let args = Self.buildChannelInterruptArgs(
+            channel: channel,
+            scope: scope,
+            worker: worker,
+            asSender: asSender,
+            textFilePath: tmpFile.path
+        )
         return await Self.runProcess(
             action: .interruptWorker,
             executable: trellis,
-            arguments: ["channel", "interrupt", channel, worker],
+            arguments: args,
             cwd: projectPath,
             environment: Self.augmentedEnvironment(prependingDir: binDir),
             timeoutSeconds: 15.0
         )
     }
 
-    public func killWorker(projectPath: String, channel: String, worker: String) async -> ActionResult {
+    public func killWorker(
+        projectPath: String,
+        channel: String,
+        scope: ChannelScope = .project,
+        worker: String,
+        force: Bool = false
+    ) async -> ActionResult {
         guard let trellis = Self.resolveTrellisCLI() else {
             return ActionResult(success: false, action: .killWorker, exitCode: 127, message: "trellis CLI not found in PATH")
         }
         let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        let args = Self.buildChannelKillArgs(
+            channel: channel,
+            scope: scope,
+            worker: worker,
+            force: force
+        )
         return await Self.runProcess(
             action: .killWorker,
             executable: trellis,
-            arguments: ["channel", "kill", channel, worker],
+            arguments: args,
+            cwd: projectPath,
+            environment: Self.augmentedEnvironment(prependingDir: binDir),
+            timeoutSeconds: 20.0
+        )
+    }
+
+    public func sendChannelMessage(
+        projectPath: String,
+        channel: String,
+        scope: ChannelScope = .project,
+        asSender: String = "hud",
+        toWorkers: [String] = [],
+        text: String
+    ) async -> ActionResult {
+        guard let trellis = Self.resolveTrellisCLI() else {
+            return ActionResult(success: false, action: .sendChannelMessage, exitCode: 127, message: "trellis CLI not found in PATH")
+        }
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else {
+            return ActionResult(success: false, action: .sendChannelMessage, exitCode: 2, message: "Message cannot be empty")
+        }
+        let tmpFile: URL
+        do {
+            tmpFile = try Self.writeSecureTempTextFile(body)
+        } catch {
+            return ActionResult(success: false, action: .sendChannelMessage, exitCode: 1, message: error.localizedDescription)
+        }
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        let args = Self.buildChannelSendArgs(
+            channel: channel,
+            scope: scope,
+            asSender: asSender,
+            toWorkers: toWorkers,
+            textFilePath: tmpFile.path
+        )
+        return await Self.runProcess(
+            action: .sendChannelMessage,
+            executable: trellis,
+            arguments: args,
+            cwd: projectPath,
+            environment: Self.augmentedEnvironment(prependingDir: binDir),
+            timeoutSeconds: 15.0
+        )
+    }
+
+    public func postForumThread(
+        projectPath: String,
+        channel: String,
+        scope: ChannelScope = .project,
+        asSender: String = "hud",
+        thread: String,
+        action: String,
+        status: String? = nil,
+        summary: String? = nil,
+        text: String? = nil
+    ) async -> ActionResult {
+        guard let trellis = Self.resolveTrellisCLI() else {
+            return ActionResult(success: false, action: .postChannelThread, exitCode: 127, message: "trellis CLI not found in PATH")
+        }
+        var tmpFile: URL?
+        defer {
+            if let tmpFile {
+                try? FileManager.default.removeItem(at: tmpFile)
+            }
+        }
+        if let rawText = text?.trimmingCharacters(in: .whitespacesAndNewlines), !rawText.isEmpty {
+            do {
+                tmpFile = try Self.writeSecureTempTextFile(rawText)
+            } catch {
+                return ActionResult(success: false, action: .postChannelThread, exitCode: 1, message: error.localizedDescription)
+            }
+        }
+        let binDir = URL(fileURLWithPath: trellis).deletingLastPathComponent().path
+        let args = Self.buildChannelPostArgs(
+            channel: channel,
+            scope: scope,
+            asSender: asSender,
+            thread: thread,
+            action: action,
+            status: status,
+            summary: summary,
+            textFilePath: tmpFile?.path
+        )
+        return await Self.runProcess(
+            action: .postChannelThread,
+            executable: trellis,
+            arguments: args,
             cwd: projectPath,
             environment: Self.augmentedEnvironment(prependingDir: binDir),
             timeoutSeconds: 15.0

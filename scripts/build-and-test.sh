@@ -5,11 +5,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 CORE_ONLY=false
+DIRECT_ONLY=false
 for arg in "$@"; do
     case "$arg" in
         --core-only) CORE_ONLY=true ;;
+        --direct) DIRECT_ONLY=true ;;
         -h|--help)
-            echo "Usage: ./scripts/build-and-test.sh [--core-only]"
+            echo "Usage: ./scripts/build-and-test.sh [--core-only] [--direct]"
             exit 0
             ;;
         *)
@@ -97,6 +99,11 @@ EOF
 
     echo "==> Direct swiftc build & tests passed! Binaries in $DIRECT_DIR"
 }
+
+if [[ "$DIRECT_ONLY" == true ]]; then
+    run_direct_build_and_test
+    exit 0
+fi
 
 TEST_LOG="$(mktemp)"
 trap 'rm -f "${TEST_LOG:-}"' EXIT
